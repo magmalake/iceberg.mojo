@@ -10,6 +10,12 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+## [0.13.3] - 2026-12-02
+
+### Changed
+
+- Pins arrow-mlake-mojo 0.4.3, avro-mojo 0.5.3, brotli-mojo 0.2.3, deflate-mojo 0.3.3, hashes-mojo 0.2.3, lint-mojo 0.2.3, lz4-mojo 0.2.3, objectstore-mojo 0.5.3, parquet-mojo 0.15.3, postgres-mojo 0.4.3, roaring-mojo 0.2.3, sqlite-mojo 0.4.3, threads-mojo 0.7.3, thrift-mojo 0.2.3, zstd-mojo 0.4.2.
+
 ## [0.13.2] - 2026-11-26
 
 ### Changed
