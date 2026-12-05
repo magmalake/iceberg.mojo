@@ -1,4 +1,5 @@
-"""Schema evolution: add columns, rename them, make them optional, widen them.
+"""Schema evolution: add, rename, widen, delete and move columns, and make
+them optional.
 
     var u = UpdateSchema()
     u.add_column("note", "string")
@@ -6,6 +7,8 @@
     u.rename_column("amount", "total")
     u.make_column_optional("region")
     u.update_column_type("qty", "long")
+    u.delete_column("legacy")
+    u.move_after("note", "id")
     _ = table.update_schema(u)                 # a filesystem table
     _ = rest.update_schema("db", "orders", u)  # or through a catalog
 
@@ -29,19 +32,30 @@ What it produces is what the spec asks for:
 Nothing here rewrites a data file. A file written before a column existed has
 no column with that id, and the reader's projection by field id already
 produces null for it; a widened column is read at the file's width and cast.
+A deleted column is simply not projected any more, and a moved one is
+projected in its new place: field ids never change, and a deleted column's id
+is never handed out again (`last-column-id` does not go down).
 
 **Only compatible changes.** An added column is optional — rows already in the
 table have no value for it, and there is no `initial-default` support on the
 write side. Type changes are the spec's promotions only: `int`→`long`,
 `float`→`double`, and `decimal(P, S)`→`decimal(P', S)` with `P' > P`. Columns
-are not deleted or moved. `union_by_name` refuses any type difference rather
-than promoting, so a caller handing it a schema always learns about a type
-change instead of having it applied.
+`union_by_name` refuses any type difference rather than promoting, so a
+caller handing it a schema always learns about a type change instead of
+having it applied.
+
+**Deletes and moves refuse what Java and PyIceberg refuse:** a field that is
+not there; a column that this same update renames, widens, makes optional or
+adds to (or one it adds); a change to a column after the update deleted it; an
+identifier field; a list element or a map key or value; a column the current
+partition spec or sort order uses (checked when the commit is prepared); and
+a move relative to a field of another struct, or to the field itself.
 """
 
 from .json import json_quote, parse_json
 from .schema import Schema, _copy_type
 from .metadata import MetadataLogEntry, TableMetadata
+from .transforms import T_VOID
 from .types import (
     NestedField,
     TypeStore,
@@ -64,6 +78,10 @@ comptime _RENAME = 1
 comptime _OPTIONAL = 2
 comptime _UNION = 3
 comptime _PROMOTE = 4
+comptime _DELETE = 5
+comptime _MOVE_FIRST = 6
+comptime _MOVE_BEFORE = 7
+comptime _MOVE_AFTER = 8
 
 
 @fieldwise_init
@@ -73,7 +91,8 @@ struct _SchemaOp(Copyable, Movable):
     """The parent for an add ("" for a top-level column); the field for the
     rest. Dotted, as `Schema.flat` names fields."""
     var name: String
-    """The new column's name, or a renamed field's new name."""
+    """The new column's name, a renamed field's new name, or the field a
+    move is relative to."""
     var text: String
     """An add's or a promotion's type as Iceberg JSON, or a union's schema."""
     var doc: String
@@ -170,6 +189,35 @@ struct UpdateSchema(Copyable, Defaultable, Movable):
             )
         )
 
+    def delete_column(mut self, path: String):
+        """Delete a field, at any depth (`legacy`, `addr.zip`,
+        `tags.element.k`). Its id is not reused, and no data file changes:
+        the column is just not read any more. A scan of a snapshot written
+        before the delete still returns it."""
+        self.ops.append(
+            _SchemaOp(_DELETE, path, String(""), String(""), String(""), False)
+        )
+
+    def move_first(mut self, path: String):
+        """Make a field the first of its struct."""
+        self.ops.append(
+            _SchemaOp(
+                _MOVE_FIRST, path, String(""), String(""), String(""), False
+            )
+        )
+
+    def move_before(mut self, path: String, before: String):
+        """Put a field just before `before`, a field of the same struct."""
+        self.ops.append(
+            _SchemaOp(_MOVE_BEFORE, path, before, String(""), String(""), False)
+        )
+
+    def move_after(mut self, path: String, after: String):
+        """Put a field just after `after`, a field of the same struct."""
+        self.ops.append(
+            _SchemaOp(_MOVE_AFTER, path, after, String(""), String(""), False)
+        )
+
     def apply(
         self, base: Schema, last_column_id: Int
     ) raises -> Tuple[Schema, Int]:
@@ -177,20 +225,36 @@ struct UpdateSchema(Copyable, Defaultable, Movable):
         `base`'s id) and the new `last-column-id`."""
         var s = base.copy()
         var next_id = last_column_id
+        var seen = _Touched(last_column_id)
         for k in range(len(self.ops)):
             ref op = self.ops[k]
+            _check_not_deleted(s, seen, op)
             if op.kind == _ADD:
-                _apply_add(s, op, next_id)
+                _apply_add(s, op, next_id, seen)
             elif op.kind == _RENAME:
+                seen.updated.append(s.flat[_field_at(s, op.path)].id)
                 _apply_rename(s, op)
             elif op.kind == _OPTIONAL:
+                seen.updated.append(s.flat[_field_at(s, op.path)].id)
                 _apply_optional(s, op.path)
             elif op.kind == _PROMOTE:
+                seen.updated.append(s.flat[_field_at(s, op.path)].id)
                 _apply_promote(s, op)
-            else:
+            elif op.kind == _DELETE:
+                _apply_delete(s, op.path, seen)
+            elif op.kind == _UNION:
                 var other = Schema.parse(op.text)
                 _union_struct(s, s.root, "", other, other.root, next_id)
+            else:
+                _apply_move(s, op)
             s._index()
+        for k in range(len(s.identifier_field_ids)):
+            if not s.has_field(s.identifier_field_ids[k]):
+                raise Error(
+                    "iceberg: cannot delete identifier field "
+                    + base.name_of(s.identifier_field_ids[k])
+                    + "; identifier fields must stay in the schema"
+                )
         return (s^, next_id)
 
 
@@ -219,6 +283,7 @@ def prepare_schema_update(
     var applied = update.apply(current, metadata.last_column_id)
     var schema = applied[0].copy()
     var last_column_id = max(applied[1], metadata.last_column_id)
+    _check_still_sourced(metadata, current, schema)
     if _same_schema(schema, current):
         return SchemaCommit(metadata.copy(), current^, False, False)
 
@@ -461,8 +526,12 @@ def _append_field(
     s.store.nodes[struct_node].fields.append(f^)
 
 
-def _apply_add(mut s: Schema, op: _SchemaOp, mut next_id: Int) raises:
+def _apply_add(
+    mut s: Schema, op: _SchemaOp, mut next_id: Int, mut seen: _Touched
+) raises:
     var target = _struct_target(s, op.path)
+    if op.path != "":
+        seen.added_to.append(_struct_target_id(s, op.path))
     var doc = parse_json(op.text)
     var t = s.store.parse_type(doc, doc.root)
     _check_known(s.store, t)
@@ -553,6 +622,200 @@ def _apply_promote(mut s: Schema, op: _SchemaOp) raises:
     s.store.nodes[t].prim = w.prim
     s.store.nodes[t].precision = w.precision
     s.store.nodes[t].scale = w.scale
+
+
+# ── deleting and moving ────────────────────────────────────────────────────
+
+
+struct _Touched(Movable):
+    """What the changes applied so far did, for the refusals Java's and
+    PyIceberg's `UpdateSchema` make: no delete of a field that was changed
+    or added to, and no change to one that was deleted."""
+
+    var base_last_id: Int
+    """The table's `last-column-id`: ids above it were added by this update."""
+    var updated: List[Int]
+    """Ids renamed, made optional or widened."""
+    var added_to: List[Int]
+    """Ids of the structs (or list elements, or map values) added to."""
+    var deleted: List[String]
+    """Paths deleted, as they were named when deleted."""
+
+    def __init__(out self, base_last_id: Int):
+        self.base_last_id = base_last_id
+        self.updated = []
+        self.added_to = []
+        self.deleted = []
+
+
+def _contains_id(ids: List[Int], id: Int) -> Bool:
+    for k in range(len(ids)):
+        if ids[k] == id:
+            return True
+    return False
+
+
+def _under_deleted(seen: _Touched, path: String) -> Bool:
+    """`path` is a field this update deleted, or inside one."""
+    for k in range(len(seen.deleted)):
+        ref d = seen.deleted[k]
+        if path == d or path.startswith(d + "."):
+            return True
+    return False
+
+
+def _check_not_deleted(s: Schema, seen: _Touched, op: _SchemaOp) raises:
+    """Refuse a change to a field an earlier delete removed. A name that is
+    there again (deleted, then added anew) is a different field and fine."""
+    if op.kind == _UNION or op.kind == _DELETE:
+        return
+    var paths = List[String]()
+    if op.path != "":
+        paths.append(op.path)
+    if op.kind == _MOVE_BEFORE or op.kind == _MOVE_AFTER:
+        paths.append(op.name)
+    for k in range(len(paths)):
+        if _exact_index(s, paths[k]) < 0 and _under_deleted(seen, paths[k]):
+            raise Error(
+                "iceberg: cannot change '"
+                + paths[k]
+                + "': this update deletes it"
+            )
+
+
+def _struct_target_id(s: Schema, parent: String) raises -> Int:
+    """The id an add under `parent` is recorded against: the field's, or its
+    list element's, or its map value's, as PyIceberg keys `_adds`."""
+    var k = _field_at(s, parent)
+    ref n = s.store.nodes[s.flat[k].type]
+    if n.kind == TK_LIST:
+        return n.element_id
+    if n.kind == TK_MAP:
+        return n.value_id
+    return s.flat[k].id
+
+
+def _apply_delete(mut s: Schema, path: String, mut seen: _Touched) raises:
+    var k = _exact_index(s, path)
+    if k < 0:
+        raise Error("iceberg: cannot delete missing column '" + path + "'")
+    var id = s.flat[k].id
+    if id > seen.base_last_id:
+        raise Error(
+            "iceberg: cannot delete '"
+            + path
+            + "': this same update adds it, and the table has no such column"
+        )
+    if _contains_id(seen.added_to, id):
+        raise Error(
+            "iceberg: cannot delete a column that has additions: '" + path + "'"
+        )
+    if _contains_id(seen.updated, id):
+        raise Error(
+            "iceberg: cannot delete a column that has updates: '" + path + "'"
+        )
+    var pos = s.flat[k].child_pos
+    if pos < 0:
+        raise Error(
+            "iceberg: cannot delete '"
+            + path
+            + "': a list element or a map key or value goes only with its list"
+            " or map"
+        )
+    _ = s.store.nodes[_owner_struct(s, k)].fields.pop(pos)
+    seen.deleted.append(path)
+
+
+def _apply_move(mut s: Schema, op: _SchemaOp) raises:
+    var k = _exact_index(s, op.path)
+    if k < 0:
+        raise Error("iceberg: cannot move missing column '" + op.path + "'")
+    var pos = s.flat[k].child_pos
+    if pos < 0:
+        raise Error(
+            "iceberg: cannot move '"
+            + op.path
+            + "': a list element or a map key or value has no place to move"
+            " to"
+        )
+    var owner = _owner_struct(s, k)
+    var id = s.flat[k].id
+    var other_id = -1
+    if op.kind != _MOVE_FIRST:
+        var where = String("before") if op.kind == _MOVE_BEFORE else String(
+            "after"
+        )
+        var j = _exact_index(s, op.name)
+        if j < 0:
+            raise Error(
+                "iceberg: cannot move '"
+                + op.path
+                + "' "
+                + where
+                + " missing column '"
+                + op.name
+                + "'"
+            )
+        other_id = s.flat[j].id
+        if other_id == id:
+            raise Error(
+                "iceberg: cannot move '" + op.path + "' " + where + " itself"
+            )
+        if s.flat[j].child_pos < 0 or _owner_struct(s, j) != owner:
+            raise Error(
+                "iceberg: cannot move '"
+                + op.path
+                + "' to a different struct: '"
+                + op.name
+                + "' is not its sibling"
+            )
+    var f = s.store.nodes[owner].fields.pop(pos)
+    var at = 0
+    if other_id >= 0:
+        ref fields = s.store.nodes[owner].fields
+        for m in range(len(fields)):
+            if fields[m].id == other_id:
+                at = m if op.kind == _MOVE_BEFORE else m + 1
+                break
+    s.store.nodes[owner].fields.insert(at, f^)
+
+
+def _check_still_sourced(
+    metadata: TableMetadata, before: Schema, after: Schema
+) raises:
+    """Refuse a delete that takes away a column the current partition spec or
+    the default sort order reads, as Java's metadata builder does. A `void`
+    partition field reads nothing and does not count."""
+    var spec = metadata.spec()
+    for k in range(len(spec.fields)):
+        ref f = spec.fields[k]
+        if f.transform.kind == T_VOID:
+            continue
+        for m in range(len(f.source_ids)):
+            _check_source(before, after, f.source_ids[m], "partition spec")
+        _check_source(before, after, f.source_id, "partition spec")
+    for k in range(len(metadata.sort_orders)):
+        ref o = metadata.sort_orders[k]
+        if o.order_id != metadata.default_sort_order_id:
+            continue
+        for m in range(len(o.fields)):
+            ref f = o.fields[m]
+            for j in range(len(f.source_ids)):
+                _check_source(before, after, f.source_ids[j], "sort order")
+            _check_source(before, after, f.source_id, "sort order")
+
+
+def _check_source(
+    before: Schema, after: Schema, id: Int, what: String
+) raises:
+    if before.has_field(id) and not after.has_field(id):
+        raise Error(
+            "iceberg: cannot delete '"
+            + before.name_of(id)
+            + "': the table's current "
+            + what
+            + " uses it"
+        )
 
 
 # ── union by name ──────────────────────────────────────────────────────────

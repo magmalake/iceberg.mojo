@@ -127,7 +127,13 @@ from iceberg.scan import (
     TableScan,
     _worker_split,
 )
-from iceberg.transforms import parse_transform
+from iceberg.transforms import (
+    parse_transform,
+    NULLS_FIRST,
+    SORT_ASC,
+    SortField,
+    SortOrder,
+)
 from iceberg.write import (
     WriteOptions,
     _align,
@@ -8382,6 +8388,444 @@ def test_rest_update_schema() raises:
         String("stale schema update"),
     )
     assert_equal(resp.status, 409)
+
+
+# ── schema evolution: deleting and moving columns ─────────────────────────
+# Every expected layout and refusal below is what PyIceberg 0.11.1's
+# `UpdateSchema._apply` gives for the same changes on the same schema. The
+# field ids are the ones PyIceberg's `create_table` assigns it, so the
+# layouts compare as text. Where PyIceberg and Java differ, the test says so
+# and follows Java.
+
+comptime MOVE_SCHEMA = String(
+    '{"schema-id":0,"type":"struct","identifier-field-ids":[1],"fields":['
+    '{"id":1,"name":"id","required":true,"type":"long"},'
+    '{"id":2,"name":"qty","required":true,"type":"int"},'
+    '{"id":3,"name":"addr","required":false,"type":{"type":"struct",'
+    '"fields":[{"id":7,"name":"city","required":true,"type":"string"},'
+    '{"id":8,"name":"zip","required":false,"type":"int"},'
+    '{"id":9,"name":"geo","required":false,"type":{"type":"struct",'
+    '"fields":[{"id":10,"name":"lat","required":false,"type":"double"},'
+    '{"id":11,"name":"lon","required":false,"type":"double"}]}}]}},'
+    '{"id":4,"name":"tags","required":false,"type":{"type":"list",'
+    '"element-id":12,"element-required":true,"element":{"type":"struct",'
+    '"fields":[{"id":13,"name":"k","required":true,"type":"string"},'
+    '{"id":14,"name":"v","required":false,"type":"string"}]}}},'
+    '{"id":5,"name":"props","required":false,"type":{"type":"map",'
+    '"key-id":15,"key":"string","value-id":16,"value-required":false,'
+    '"value":{"type":"struct","fields":['
+    '{"id":17,"name":"a","required":false,"type":"int"},'
+    '{"id":18,"name":"b","required":false,"type":"int"}]}}},'
+    '{"id":6,"name":"note","required":false,"type":"string"}]}'
+)
+
+
+def _layout(s: Schema) -> String:
+    """Every field, element, key and value as `path=id`, depth first."""
+    var out = String("")
+    for k in range(len(s.flat)):
+        if k > 0:
+            out += " "
+        out += s.flat[k].name + "=" + String(s.flat[k].id)
+    return out^
+
+
+def test_update_schema_delete_columns() raises:
+    var base = Schema.parse(MOVE_SCHEMA)
+    var u = UpdateSchema()
+    u.delete_column("note")
+    u.delete_column("addr.geo.lat")
+    u.delete_column("tags.element.v")
+    u.delete_column("props.value.b")
+    var applied = u.apply(base, 18)
+    assert_equal(
+        _layout(applied[0]),
+        (
+            "id=1 qty=2 addr=3 addr.city=7 addr.zip=8 addr.geo=9"
+            " addr.geo.lon=11 tags=4 tags.element=12 tags.element.k=13 props=5"
+            " props.key=15 props.value=16 props.value.a=17"
+        ),
+    )
+    # Deleting gives back no ids.
+    assert_equal(applied[1], 18)
+
+    # A whole struct, and what is inside it, goes at once.
+    var whole = UpdateSchema()
+    whole.delete_column("addr")
+    assert_equal(
+        _layout(whole.apply(base, 18)[0]),
+        (
+            "id=1 qty=2 tags=4 tags.element=12 tags.element.k=13"
+            " tags.element.v=14 props=5 props.key=15 props.value=16"
+            " props.value.a=17 props.value.b=18 note=6"
+        ),
+    )
+
+    # Deleted, then added again by name: a new column with a new id, last.
+    var readd = UpdateSchema()
+    readd.delete_column("note")
+    readd.add_column("note", "string")
+    var again = readd.apply(base, 18)
+    assert_equal(again[0].find_by_name("note").id, 19)
+    assert_equal(again[0].columns()[len(again[0].columns()) - 1].name, "note")
+    assert_equal(again[1], 19)
+
+
+def test_update_schema_move_columns() raises:
+    var base = Schema.parse(MOVE_SCHEMA)
+    var u = UpdateSchema()
+    u.move_first("note")
+    u.move_before("addr.zip", "addr.city")
+    u.move_after("addr.geo.lat", "addr.geo.lon")
+    u.move_after("tags.element.k", "tags.element.v")
+    u.move_first("props.value.b")
+    u.move_after("qty", "tags")
+    var applied = u.apply(base, 18)
+    assert_equal(
+        _layout(applied[0]),
+        (
+            "note=6 id=1 addr=3 addr.zip=8 addr.city=7 addr.geo=9"
+            " addr.geo.lon=11 addr.geo.lat=10 tags=4 tags.element=12"
+            " tags.element.v=14 tags.element.k=13 qty=2 props=5 props.key=15"
+            " props.value=16 props.value.b=18 props.value.a=17"
+        ),
+    )
+    assert_equal(applied[1], 18)
+
+    # A column added by the same update can be moved, at any depth.
+    var added = UpdateSchema()
+    added.add_column("x", "int")
+    added.move_first("x")
+    added.add_nested_column("addr", "w", "int")
+    added.move_before("addr.w", "addr.city")
+    var a = added.apply(base, 18)
+    assert_equal(
+        _layout(a[0]),
+        (
+            "x=19 id=1 qty=2 addr=3 addr.w=20 addr.city=7 addr.zip=8 addr.geo=9"
+            " addr.geo.lat=10 addr.geo.lon=11 tags=4 tags.element=12"
+            " tags.element.k=13 tags.element.v=14 props=5 props.key=15"
+            " props.value=16 props.value.a=17 props.value.b=18 note=6"
+        ),
+    )
+    assert_equal(a[1], 20)
+
+    # A move and a delete of another column in one update.
+    var both = UpdateSchema()
+    both.move_first("note")
+    both.delete_column("qty")
+    assert_equal(
+        _layout(both.apply(base, 18)[0]),
+        (
+            "note=6 id=1 addr=3 addr.city=7 addr.zip=8 addr.geo=9"
+            " addr.geo.lat=10 addr.geo.lon=11 tags=4 tags.element=12"
+            " tags.element.k=13 tags.element.v=14 props=5 props.key=15"
+            " props.value=16 props.value.a=17 props.value.b=18"
+        ),
+    )
+
+
+def test_update_schema_delete_and_move_refusals() raises:
+    var base = Schema.parse(MOVE_SCHEMA)
+
+    def refuses(u: UpdateSchema, base: Schema, contains: String) raises:
+        with assert_raises(contains=contains):
+            _ = u.apply(base, 18)
+
+    var missing = UpdateSchema()
+    missing.delete_column("nope")
+    refuses(missing, base, "missing column 'nope'")
+    var promoted = UpdateSchema()
+    promoted.update_column_type("qty", "long")
+    promoted.delete_column("qty")
+    refuses(promoted, base, "has updates")
+    var renamed = UpdateSchema()
+    renamed.rename_column("note", "remark")
+    renamed.delete_column("remark")
+    refuses(renamed, base, "has updates")
+    var optional = UpdateSchema()
+    optional.make_column_optional("addr.city")
+    optional.delete_column("addr.city")
+    refuses(optional, base, "has updates")
+    var then_rename = UpdateSchema()
+    then_rename.delete_column("qty")
+    then_rename.rename_column("qty", "n")
+    refuses(then_rename, base, "this update deletes it")
+    var then_promote = UpdateSchema()
+    then_promote.delete_column("qty")
+    then_promote.update_column_type("qty", "long")
+    refuses(then_promote, base, "this update deletes it")
+    var then_move = UpdateSchema()
+    then_move.delete_column("qty")
+    then_move.move_first("qty")
+    refuses(then_move, base, "this update deletes it")
+    var additions = UpdateSchema()
+    additions.add_nested_column("addr", "w", "int")
+    additions.delete_column("addr")
+    refuses(additions, base, "has additions")
+    # PyIceberg accepts this one and drops the addition with its parent;
+    # Java refuses it ("Cannot add to a column that will be deleted").
+    var into_deleted = UpdateSchema()
+    into_deleted.delete_column("addr")
+    into_deleted.add_nested_column("addr", "w", "int")
+    refuses(into_deleted, base, "this update deletes it")
+    var just_added = UpdateSchema()
+    just_added.add_column("x", "int")
+    just_added.delete_column("x")
+    refuses(just_added, base, "this same update adds it")
+    var ident = UpdateSchema()
+    ident.delete_column("id")
+    refuses(ident, base, "identifier field")
+    var element = UpdateSchema()
+    element.delete_column("tags.element")
+    refuses(element, base, "list element")
+    var key = UpdateSchema()
+    key.delete_column("props.key")
+    refuses(key, base, "map key")
+    var value = UpdateSchema()
+    value.delete_column("props.value")
+    refuses(value, base, "map key or value")
+
+    var move_missing = UpdateSchema()
+    move_missing.move_first("nope")
+    refuses(move_missing, base, "cannot move missing column 'nope'")
+    var before_missing = UpdateSchema()
+    before_missing.move_before("qty", "nope")
+    refuses(before_missing, base, "before missing column 'nope'")
+    var after_missing = UpdateSchema()
+    after_missing.move_after("qty", "nope")
+    refuses(after_missing, base, "after missing column 'nope'")
+    var before_itself = UpdateSchema()
+    before_itself.move_before("qty", "qty")
+    refuses(before_itself, base, "before itself")
+    var after_itself = UpdateSchema()
+    after_itself.move_after("qty", "qty")
+    refuses(after_itself, base, "after itself")
+    var cross = UpdateSchema()
+    cross.move_before("addr.zip", "qty")
+    refuses(cross, base, "different struct")
+    var deeper = UpdateSchema()
+    deeper.move_after("addr.geo.lat", "addr.zip")
+    refuses(deeper, base, "different struct")
+    var up = UpdateSchema()
+    up.move_after("qty", "addr.zip")
+    refuses(up, base, "different struct")
+    var move_element = UpdateSchema()
+    move_element.move_first("tags.element")
+    refuses(move_element, base, "list element")
+
+
+def test_update_schema_delete_refuses_partition_and_sort_sources() raises:
+    """Java's metadata builder refuses a schema the current partition spec or
+    sort order cannot find its source column in. PyIceberg 0.11.1 does not
+    check; this follows Java."""
+    var catalog = fresh_catalog("schema_delete_sources")
+    var schema = Schema.parse(WRITE_SCHEMA)
+    var spec = PartitionSpec(
+        0,
+        [
+            PartitionField.single(
+                2, 1000, String("region"), Transform.identity()
+            )
+        ],
+    )
+    var t = catalog.create_table(String("db"), String("t"), schema, spec)
+    var u = UpdateSchema()
+    u.delete_column("region")
+    with assert_raises(contains="partition spec uses it"):
+        _ = prepare_schema_update(t.metadata, u)
+    # A column the spec does not read goes.
+    var other = UpdateSchema()
+    other.delete_column("amount")
+    assert_true(prepare_schema_update(t.metadata, other).changed)
+
+    # The default sort order, likewise.
+    var plain = catalog.create_table(String("db"), String("s"), schema)
+    var m = plain.metadata.copy()
+    m.sort_orders.append(
+        SortOrder(
+            1,
+            [SortField(3, [3], Transform.identity(), SORT_ASC, NULLS_FIRST)],
+        )
+    )
+    m.default_sort_order_id = 1
+    var by_amount = UpdateSchema()
+    by_amount.delete_column("amount")
+    with assert_raises(contains="sort order uses it"):
+        _ = prepare_schema_update(m, by_amount)
+    # A sort order that is not the default does not hold a column.
+    m.default_sort_order_id = 0
+    assert_true(prepare_schema_update(m, by_amount).changed)
+
+
+def moved_batch(schema: Schema, start: Int, n: Int) raises -> RecordBatch:
+    """Rows for `WRITE_SCHEMA` with `amount` deleted and `ok` moved first:
+    `ok`, `id`, `region`, `ts`."""
+    var ok = ColumnBuilder.of(schema, 5)
+    var ids = ColumnBuilder.of(schema, 1)
+    var region = ColumnBuilder.of(schema, 2)
+    var ts = ColumnBuilder.of(schema, 4)
+    for k in range(n):
+        var i = start + k
+        ok.add(Datum.bool_(i % 2 == 0))
+        ids.add(Datum.long_(Int64(i)))
+        region.add(Datum.string_(write_region(i)))
+        ts.add(Datum.integral(ts.kind, WRITE_DAY * WRITE_MICROS_PER_DAY))
+    return batch_of([ok^, ids^, region^, ts^])
+
+
+def _check_deleted_and_moved(
+    var after: Table, before: Int64, first_rows: Int
+) raises:
+    """`after` had `amount` deleted and `ok` moved first, after a snapshot
+    `before` of `first_rows` rows was written."""
+    assert_equal(after.metadata.last_column_id, 5)
+    var cols = after.metadata.schema().columns()
+    assert_equal(len(cols), 4)
+    assert_equal(cols[0].name, "ok")
+    assert_equal(cols[1].name, "id")
+    assert_equal(cols[3].name, "ts")
+    var now = after.scan().to_table()
+    assert_equal(now.num_columns(), 4)
+    assert_equal(now.name(0), "ok")
+    assert_equal(now.name(1), "id")
+    assert_equal(now.num_rows(), first_rows)
+    for c in range(now.num_columns()):
+        assert_true(now.name(c) != "amount", "a deleted column is not read")
+    # The snapshot as written still has it, with its values.
+    var then = after.scan().use_snapshot(before).to_table()
+    assert_equal(then.num_columns(), 5)
+    assert_equal(then.name(2), "amount")
+    for r in range(then.num_rows()):
+        var id = Int(then.value(r, 0).i)
+        if id % 4 == 0:
+            assert_false(then.value(r, 2).valid)
+        else:
+            assert_equal(then.value(r, 2).f, Float64(id) * 1.5)
+
+
+def test_update_schema_delete_and_move_on_a_table() raises:
+    """The acceptance test: through the filesystem catalog, a delete and a
+    move commit a new schema and rewrite nothing; the current snapshot reads
+    without the column, in the new order; the older snapshot still reads
+    it; the name mapping keeps the deleted name."""
+    var catalog = fresh_catalog("schema_delete_move")
+    var schema = Schema.parse(WRITE_SCHEMA)
+    var mapping = String(
+        '[{"field-id":1,"names":["id"]},{"field-id":2,"names":["region"]},'
+        '{"field-id":3,"names":["amount"]},{"field-id":4,"names":["ts"]},'
+        '{"field-id":5,"names":["ok"]}]'
+    )
+    var props = Dict[String, String]()
+    props["schema.name-mapping.default"] = mapping
+    _ = catalog.create_table(
+        String("db"),
+        String("t"),
+        schema,
+        PartitionSpec.unpartitioned(),
+        props^,
+    )
+    var t = catalog.load_table(String("db"), String("t"))
+    var first = List[RecordBatch]()
+    first.append(write_batch(schema, 0, 8))
+    _ = t.append(first)
+    var before = t.metadata.current_snapshot_id
+    var manifest_list = t.metadata.current_snapshot().manifest_list
+
+    var u = UpdateSchema()
+    u.delete_column("amount")
+    u.move_first("ok")
+    var evolved = t.update_schema(u)
+    assert_equal(evolved.schema_id, 1)
+    assert_false(evolved.has_field(3))
+
+    var back = catalog.load_table(String("db"), String("t"))
+    assert_equal(back.metadata.current_schema_id, 1)
+    assert_equal(len(back.metadata.schemas), 2)
+    assert_equal(back.metadata.current_snapshot_id, before)
+    assert_equal(back.metadata.current_snapshot().manifest_list, manifest_list)
+    assert_equal(
+        back.metadata.properties["schema.name-mapping.default"], mapping
+    )
+    _check_deleted_and_moved(back.copy(), before, 8)
+
+    # New rows are written in the new layout and read with the old ones.
+    var second = List[RecordBatch]()
+    second.append(moved_batch(evolved, 8, 3))
+    _ = back.append(second)
+    var all = back.scan().select([String("id"), String("ok")]).to_table()
+    assert_equal(all.num_rows(), 11)
+
+    # Moving it back makes the original order current again, by id, without
+    # the deleted column; deleting gave back no id.
+    var undo = UpdateSchema()
+    undo.move_after("ok", "ts")
+    var s = back.update_schema(undo)
+    assert_equal(s.schema_id, 2)
+    assert_equal(s.columns()[3].name, "ok")
+    assert_equal(back.metadata.last_column_id, 5)
+    var readd = UpdateSchema()
+    readd.add_column("amount", "double")
+    var r = back.update_schema(readd)
+    assert_equal(r.find_by_name("amount").id, 6)
+    var nulls = back.scan().filter('["is-null","amount"]').to_table()
+    assert_equal(nulls.num_rows(), 11)
+
+
+def _sql_catalog_delete_and_move_on(backend: String) raises:
+    var cat = fresh_sql_catalog("schema_delete_move", backend)
+    cat.create_namespace("db")
+    var schema = Schema.parse(WRITE_SCHEMA)
+    _ = cat.create_table("db", "t", schema)
+    var first = List[RecordBatch]()
+    first.append(write_batch(schema, 0, 6))
+    var written = cat.append("db", "t", first)
+    var before = written.metadata.current_snapshot_id
+    var u = UpdateSchema()
+    u.delete_column("amount")
+    u.move_first("ok")
+    var after = cat.update_schema("db", "t", u)
+    assert_equal(after.metadata.current_schema_id, 1)
+    var back = cat.load_table("db", "t")
+    assert_equal(back.metadata_location, after.metadata_location)
+    _check_deleted_and_moved(back^, before, 6)
+
+
+def test_sql_catalog_delete_and_move_columns() raises:
+    for backend in sql_catalog_backends():
+        _sql_catalog_delete_and_move_on(backend)
+
+
+def test_rest_delete_and_move_columns() raises:
+    """The same through the mock REST server: `add-schema` and
+    `set-current-schema` -1, as for any schema change."""
+    if getenv("ICEBERG_TEST_REST", "") == "":
+        print("  (skipped: no ICEBERG_TEST_REST)")
+        return
+    var catalog = rest_write_catalog()
+    var schema = Schema.parse(WRITE_SCHEMA)
+    var name = String("schema_delete_move")
+    _ = catalog.create_table(
+        String("wr"), name, schema, PartitionSpec.unpartitioned()
+    )
+    var batches = List[RecordBatch]()
+    batches.append(write_batch(schema, 0, 5))
+    var written = catalog.append(String("wr"), name, batches)
+    var before = written.metadata.current_snapshot_id
+    var u = UpdateSchema()
+    u.delete_column("amount")
+    u.move_first("ok")
+    var c = prepare_schema_update(written.metadata, u)
+    var doc = parse_json(
+        schema_update_body(String("wr"), name, written.metadata, c)
+    )
+    var ups = doc.get(doc.root, "updates")
+    assert_equal(doc.req_string(doc.at(ups, 0), "action"), "add-schema")
+    assert_equal(Int(doc.req_int(doc.at(ups, 0), "last-column-id")), 5)
+    assert_equal(Int(doc.req_int(doc.at(ups, 1), "schema-id")), -1)
+    var after = catalog.update_schema(String("wr"), name, u)
+    assert_equal(after.metadata.current_schema_id, 1)
+    _check_deleted_and_moved(catalog.load_table(String("wr"), name), before, 5)
 
 
 # ── writing without copies ─────────────────────────────────────────────────
