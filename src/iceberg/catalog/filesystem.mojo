@@ -47,6 +47,12 @@ from ..metadata_log import (
     record_previous,
     trim_metadata_log,
 )
+from ..orphans import (
+    DEFAULT_ORPHAN_AGE_MS,
+    OrphanOptions,
+    OrphanResult,
+    remove_orphan_files as _remove_orphan_files,
+)
 from ..read import ScanOptions
 from ..io import FileIO, basename, dirname, join_path
 from ..json import substr
@@ -789,6 +795,29 @@ struct Table(Copyable, Movable):
                 continue
             _ = delete_expired_files(self.io, result)
             return result^
+
+    def remove_orphan_files(
+        self,
+        older_than_ms: Int64 = DEFAULT_ORPHAN_AGE_MS,
+        dry_run: Bool = True,
+        allow_short_older_than: Bool = False,
+    ) raises -> OrphanResult:
+        """Find the files under the table's location that nothing in its
+        current metadata references and that are older than `older_than_ms`
+        (three days), and delete them unless `dry_run` (the default). See
+        `iceberg.orphans` for the rules and the refusals."""
+        var options = OrphanOptions(older_than_ms, dry_run)
+        options.allow_short_older_than = allow_short_older_than
+        return self.remove_orphan_files_with(options)
+
+    def remove_orphan_files_with(
+        self, options: OrphanOptions
+    ) raises -> OrphanResult:
+        """`remove_orphan_files` with every option (scheme and authority
+        equivalences, prefix-mismatch mode, locations, the clock)."""
+        return _remove_orphan_files(
+            self.io, self.metadata, self.metadata_location, options
+        )
 
     def update_schema(mut self, update: UpdateSchema) raises -> Schema:
         """Commit schema changes; returns the new current schema.
