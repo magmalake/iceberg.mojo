@@ -11030,3 +11030,758 @@ def test_rest_update_spec() raises:
         String("stale spec update"),
     )
     assert_equal(resp.status, 409)
+
+
+# ── branches and tags: ManageSnapshots and writes to a branch ──────────────
+# The semantics, and every refusal, are Java's `ManageSnapshots`
+# (`UpdateSnapshotReferencesOperation`) and `SnapshotProducer.targetBranch`;
+# the external gate — PyIceberg 0.11.1 reading the refs and each ref's rows,
+# DuckDB reading the table, and our reading refs PyIceberg made — is
+# tools/verify_written.py and tools/verify_sql_catalog.py.
+
+from iceberg.manage_snapshots import (
+    ManageSnapshots,
+    branch_state,
+    onto_branch,
+    prepare_ref_update,
+    ref_update_body,
+)
+from iceberg.metadata import MAIN_BRANCH
+
+
+def _ref_of(m: TableMetadata, name: String) raises -> SnapshotRef:
+    var at = m.ref_index(name)
+    if at < 0:
+        raise Error("no ref " + name)
+    return m.refs[at].copy()
+
+
+def _ids_on(t: Table, name: String) raises -> List[Int]:
+    """The ids a scan of ref `name` returns, sorted."""
+    return _sorted_ids(
+        t.scan().use_ref(name).select([String("id")]).to_table(), 0
+    )
+
+
+def _range_ids(start: Int, end: Int) -> List[Int]:
+    var out = List[Int]()
+    for i in range(start, end):
+        out.append(i)
+    return out^
+
+
+def _snapshot_ids(t: Table) -> List[Int64]:
+    """Snapshot ids in commit order: s[0] is the first append's."""
+    var out = List[Int64]()
+    for k in range(len(t.metadata.snapshots)):
+        out.append(t.metadata.snapshots[k].snapshot_id)
+    return out^
+
+
+def test_manage_snapshots_create_replace_drop() raises:
+    """Every operation, committed one by one to a filesystem table and read
+    back from disk: refs, types, snapshot ids and retention."""
+    var t = build_written_table("refs_ops", "unpartitioned", 2, 3)
+    var dir = dirname(dirname(t.metadata_location))
+    var s = _snapshot_ids(t)
+    var m = ManageSnapshots()
+    m.create_branch("dev")
+    m.create_tag("v1", s[0])
+    m.create_branch("old", s[1])
+    m.set_min_snapshots_to_keep("dev", 3)
+    m.set_max_snapshot_age_ms("dev", 3600000)
+    m.set_max_ref_age_ms("dev", 86400000)
+    m.set_max_ref_age_ms("v1", 7200000)
+    var refs = t.manage_snapshots(m)
+    assert_equal(len(refs), 4)
+    var back = Table.load_local(dir)
+    var dev = _ref_of(back.metadata, "dev")
+    assert_true(dev.is_branch())
+    assert_equal(dev.snapshot_id, s[2], "the current snapshot")
+    assert_equal(dev.min_snapshots_to_keep, 3)
+    assert_equal(dev.max_snapshot_age_ms, 3600000)
+    assert_equal(dev.max_ref_age_ms, 86400000)
+    var v1 = _ref_of(back.metadata, "v1")
+    assert_equal(v1.type, "tag")
+    assert_equal(v1.snapshot_id, s[0])
+    assert_equal(v1.max_ref_age_ms, 7200000)
+    assert_false(v1.has_min_snapshots_to_keep)
+    assert_equal(_ref_of(back.metadata, "old").snapshot_id, s[1])
+    assert_equal(back.metadata.current_snapshot_id, s[2], "main stays")
+    assert_equal(_ids_on(back, "v1"), _range_ids(0, 6))
+    assert_equal(_ids_on(back, "old"), _range_ids(0, 12))
+
+    # Replace keeps retention; fast-forward to a descendant; rename; drop.
+    var r = ManageSnapshots()
+    r.replace_tag("v1", s[1])
+    r.replace_branch("dev", s[0])
+    r.fast_forward("old", "main")
+    r.rename_branch("dev", "qa")
+    _ = back.manage_snapshots(r)
+    var again = Table.load_local(dir)
+    v1 = _ref_of(again.metadata, "v1")
+    assert_equal(v1.snapshot_id, s[1])
+    assert_equal(v1.max_ref_age_ms, 7200000, "a replace keeps retention")
+    assert_equal(again.metadata.ref_index("dev"), -1)
+    var qa = _ref_of(again.metadata, "qa")
+    assert_equal(qa.snapshot_id, s[0])
+    assert_equal(qa.min_snapshots_to_keep, 3, "a rename keeps retention")
+    assert_equal(_ref_of(again.metadata, "old").snapshot_id, s[2])
+    var to = ManageSnapshots()
+    to.replace_branch("qa", "v1")
+    _ = again.manage_snapshots(to)
+    assert_equal(_ref_of(again.metadata, "qa").snapshot_id, s[1])
+
+    var d = ManageSnapshots()
+    d.drop_branch("qa")
+    d.drop_tag("v1")
+    d.drop_branch("old")
+    var left = again.manage_snapshots(d)
+    assert_equal(len(left), 1)
+    assert_equal(left[0].name, MAIN_BRANCH)
+    var last = Table.load_local(dir)
+    assert_equal(len(last.metadata.refs), 1)
+    # Nothing to change writes nothing.
+    var loc = last.metadata_location
+    _ = last.manage_snapshots(ManageSnapshots())
+    assert_equal(last.metadata_location, loc)
+
+
+def test_manage_snapshots_refuses_what_java_refuses() raises:
+    var t = build_written_table("refs_refuse", "unpartitioned", 2, 3)
+    var s = _snapshot_ids(t)
+    var setup = ManageSnapshots()
+    setup.create_branch("dev", s[1])
+    setup.create_tag("v1", s[0])
+    _ = t.manage_snapshots(setup)
+    var meta = t.metadata.copy()
+
+    def refuses(
+        meta: TableMetadata, u: ManageSnapshots, contains: String
+    ) raises:
+        try:
+            _ = prepare_ref_update(meta, u)
+        except e:
+            if contains not in String(e):
+                raise Error(
+                    "refused, but not for '" + contains + "': " + String(e)
+                )
+            return
+        raise Error("not refused: " + contains)
+
+    var a = ManageSnapshots()
+    a.create_branch("dev")
+    refuses(meta, a, "ref dev already exists")
+    var b = ManageSnapshots()
+    b.create_tag("v1", s[2])
+    refuses(meta, b, "ref v1 already exists")
+    var b2 = ManageSnapshots()
+    b2.create_tag("dev", s[2])
+    refuses(meta, b2, "ref dev already exists")
+    var c = ManageSnapshots()
+    c.replace_branch("nope", s[0])
+    refuses(meta, c, "branch does not exist: nope")
+    var c2 = ManageSnapshots()
+    c2.replace_tag("nope", s[0])
+    refuses(meta, c2, "tag does not exist: nope")
+    var c3 = ManageSnapshots()
+    c3.drop_branch("nope")
+    refuses(meta, c3, "branch does not exist: nope")
+    var c4 = ManageSnapshots()
+    c4.drop_tag("nope")
+    refuses(meta, c4, "tag does not exist: nope")
+    var c5 = ManageSnapshots()
+    c5.rename_branch("nope", "x")
+    refuses(meta, c5, "branch does not exist: nope")
+    var c6 = ManageSnapshots()
+    c6.set_max_ref_age_ms("nope", 1)
+    refuses(meta, c6, "ref does not exist: nope")
+    var c7 = ManageSnapshots()
+    c7.set_min_snapshots_to_keep("nope", 1)
+    refuses(meta, c7, "branch does not exist: nope")
+    var c8 = ManageSnapshots()
+    c8.fast_forward("dev", "nope")
+    refuses(meta, c8, "ref does not exist: nope")
+    var c9 = ManageSnapshots()
+    c9.fast_forward("nope", "main")
+    refuses(meta, c9, "branch to update does not exist: nope")
+    # A tag where a branch is needed, and the reverse.
+    var d = ManageSnapshots()
+    d.replace_branch("v1", s[1])
+    refuses(meta, d, "ref v1 is a tag not a branch")
+    var d2 = ManageSnapshots()
+    d2.drop_branch("v1")
+    refuses(meta, d2, "ref v1 is a tag not a branch")
+    var d3 = ManageSnapshots()
+    d3.rename_branch("v1", "v2")
+    refuses(meta, d3, "ref v1 is a tag not a branch")
+    var d4 = ManageSnapshots()
+    d4.fast_forward("v1", "main")
+    refuses(meta, d4, "ref v1 is a tag not a branch")
+    var d5 = ManageSnapshots()
+    d5.set_min_snapshots_to_keep("v1", 2)
+    refuses(meta, d5, "tags do not support setting min-snapshots-to-keep")
+    var d6 = ManageSnapshots()
+    d6.set_max_snapshot_age_ms("v1", 2)
+    refuses(meta, d6, "tags do not support setting max-snapshot-age-ms")
+    var d7 = ManageSnapshots()
+    d7.replace_tag("dev", s[0])
+    refuses(meta, d7, "ref dev is a branch not a tag")
+    var d8 = ManageSnapshots()
+    d8.drop_tag("dev")
+    refuses(meta, d8, "ref dev is a branch not a tag")
+    # Unknown snapshots.
+    var e = ManageSnapshots()
+    e.create_branch("x", 12345)
+    refuses(meta, e, "unknown snapshot: 12345")
+    var e2 = ManageSnapshots()
+    e2.create_tag("x", 12345)
+    refuses(meta, e2, "unknown snapshot: 12345")
+    var e3 = ManageSnapshots()
+    e3.replace_branch("dev", 12345)
+    refuses(meta, e3, "unknown snapshot: 12345")
+    var e4 = ManageSnapshots()
+    e4.replace_tag("v1", 12345)
+    refuses(meta, e4, "unknown snapshot: 12345")
+    # main cannot go; a rename cannot take a used name.
+    var f = ManageSnapshots()
+    f.drop_branch("main")
+    refuses(meta, f, "cannot remove main branch")
+    var f2 = ManageSnapshots()
+    f2.rename_branch("main", "trunk")
+    refuses(meta, f2, "cannot rename main branch")
+    var f3 = ManageSnapshots()
+    f3.rename_branch("dev", "v1")
+    refuses(meta, f3, "ref v1 already exists")
+    # A fast-forward to something that does not descend from the head:
+    # main (s[2]) cannot go back to v1 (s[0]), nor to a sibling line.
+    var g = ManageSnapshots()
+    g.fast_forward("main", "v1")
+    refuses(meta, g, "cannot fast-forward: main is not an ancestor of v1")
+    # ... while a plain replace may go anywhere.
+    var g2 = ManageSnapshots()
+    g2.replace_branch("main", "v1")
+    _ = prepare_ref_update(meta, g2)
+    # Settings that are not positive are refused as they are recorded.
+    var h = ManageSnapshots()
+    with assert_raises(contains="greater than 0"):
+        h.set_min_snapshots_to_keep("dev", 0)
+    with assert_raises(contains="greater than 0"):
+        h.set_max_snapshot_age_ms("dev", 0)
+    with assert_raises(contains="greater than 0"):
+        h.set_max_ref_age_ms("dev", -1)
+    with assert_raises(contains="cannot be empty"):
+        h.create_tag("", s[0])
+    # A table with no snapshot has nothing to branch from.
+    var empty = fresh_catalog("refs_empty").create_table(
+        "db", "t", Schema.parse(WRITE_SCHEMA)
+    )
+    var i = ManageSnapshots()
+    i.create_branch("dev")
+    refuses(empty.metadata, i, "no current snapshot")
+    # Changes apply in order: a ref made earlier in the same update can be
+    # changed later in it, and one dropped can be made again.
+    var j = ManageSnapshots()
+    j.create_tag("t1", s[0])
+    j.replace_tag("t1", s[1])
+    j.drop_tag("v1")
+    j.create_tag("v1", s[2])
+    var c_ok = prepare_ref_update(meta, j)
+    assert_equal(_ref_of(c_ok.metadata, "t1").snapshot_id, s[1])
+    assert_equal(_ref_of(c_ok.metadata, "v1").snapshot_id, s[2])
+    # Nothing on disk moved through any of it.
+    t.refresh()
+    assert_equal(_ref_of(t.metadata, "v1").snapshot_id, s[0])
+
+
+def test_manage_snapshots_moving_main() raises:
+    """Pointing main elsewhere moves the current snapshot and logs it, as
+    Java's metadata builder does; the other refs stay."""
+    var t = build_written_table("refs_main", "unpartitioned", 2, 3)
+    var s = _snapshot_ids(t)
+    var log = len(t.metadata.snapshot_log)
+    var m = ManageSnapshots()
+    m.create_tag("head", s[2])
+    m.replace_branch("main", s[0])
+    _ = t.manage_snapshots(m)
+    var back = Table.load_local(dirname(dirname(t.metadata_location)))
+    assert_equal(back.metadata.current_snapshot_id, s[0])
+    assert_equal(len(back.metadata.snapshot_log), log + 1)
+    assert_equal(back.metadata.snapshot_log[log].snapshot_id, s[0])
+    assert_equal(len(ids_of(back)), 6)
+    var f = ManageSnapshots()
+    f.fast_forward("main", "head")
+    _ = back.manage_snapshots(f)
+    assert_equal(back.metadata.current_snapshot_id, s[2])
+    assert_equal(len(ids_of(back)), 18)
+
+
+def test_manage_snapshots_concurrent() raises:
+    """Two writers from the same start: the second reloads and applies its
+    changes to the refs that won, and is refused where they clash."""
+    var t = build_written_table("refs_race", "unpartitioned", 2, 2)
+    var dir = dirname(dirname(t.metadata_location))
+    var s = _snapshot_ids(t)
+    var a = Table.load_local(dir)
+    var b = Table.load_local(dir)
+    var c = Table.load_local(dir)
+    var ua = ManageSnapshots()
+    ua.create_tag("x", s[0])
+    _ = a.manage_snapshots(ua)
+    var ub = ManageSnapshots()
+    ub.create_tag("y", s[1])
+    _ = b.manage_snapshots(ub)
+    var back = Table.load_local(dir)
+    assert_equal(_ref_of(back.metadata, "x").snapshot_id, s[0])
+    assert_equal(_ref_of(back.metadata, "y").snapshot_id, s[1])
+    var uc = ManageSnapshots()
+    uc.create_tag("x", s[1])
+    with assert_raises(contains="ref x already exists"):
+        _ = c.manage_snapshots(uc)
+    # One dropped meanwhile cannot be dropped again.
+    var d = Table.load_local(dir)
+    var e = Table.load_local(dir)
+    var drop = ManageSnapshots()
+    drop.drop_tag("y")
+    _ = d.manage_snapshots(drop)
+    with assert_raises(contains="tag does not exist: y"):
+        _ = e.manage_snapshots(drop)
+
+
+def test_ref_update_rest_body() raises:
+    """Requirements: the table uuid, and every touched ref where it was
+    (null for one that is new); updates: removals, then sets with their
+    retention."""
+    var t = build_written_table("refs_body", "unpartitioned", 2, 2)
+    var s = _snapshot_ids(t)
+    var setup = ManageSnapshots()
+    setup.create_branch("dev", s[0])
+    _ = t.manage_snapshots(setup)
+    var m = ManageSnapshots()
+    m.rename_branch("dev", "qa")
+    m.create_tag("v1", s[1])
+    m.set_max_ref_age_ms("v1", 1000)
+    var c = prepare_ref_update(t.metadata, m)
+    var body = ref_update_body(String("db.sub"), String("t"), t.metadata, c)
+    var want = (
+        String('{"identifier":{"namespace":["db","sub"],"name":"t"},')
+        + '"requirements":[{"type":"assert-table-uuid","uuid":"'
+        + t.metadata.table_uuid
+        + '"},{"type":"assert-ref-snapshot-id","ref":"dev","snapshot-id":'
+        + String(s[0])
+        + '},{"type":"assert-ref-snapshot-id","ref":"qa","snapshot-id":null}'
+        + ',{"type":"assert-ref-snapshot-id","ref":"v1","snapshot-id":null}'
+        + '],"updates":[{"action":"remove-snapshot-ref","ref-name":"dev"},'
+        + '{"action":"set-snapshot-ref","ref-name":"qa","type":"branch",'
+        + '"snapshot-id":'
+        + String(s[0])
+        + '},{"action":"set-snapshot-ref","ref-name":"v1","type":"tag",'
+        + '"snapshot-id":'
+        + String(s[1])
+        + ',"max-ref-age-ms":1000}]}'
+    )
+    assert_equal(body, want)
+    # An append to a branch asserts and moves that branch, keeping its
+    # retention, and leaves main out of it.
+    var r = ManageSnapshots()
+    r.set_min_snapshots_to_keep("dev", 2)
+    _ = t.manage_snapshots(r)
+    var files = write_data_files(
+        t.io,
+        t.metadata.location,
+        [write_batch(t.metadata.schema(), 50, 2)],
+        t.metadata.schema(),
+        PartitionSpec.unpartitioned(),
+        0,
+        WriteOptions(),
+    )
+    var result = onto_branch(
+        prepare_append(
+            t.io,
+            branch_state(t.metadata, "dev"),
+            files^,
+            Dict[String, String](),
+        ),
+        t.metadata,
+        "dev",
+    )
+    var append = commit_append_body(
+        String("db"), String("t"), t.metadata, result
+    )
+    assert_true(
+        '{"type":"assert-ref-snapshot-id","ref":"dev","snapshot-id":'
+        + String(s[0])
+        + "}"
+        in append,
+        append,
+    )
+    assert_true(
+        '{"action":"set-snapshot-ref","ref-name":"dev","type":"branch",'
+        + '"snapshot-id":'
+        + String(result.snapshot_id)
+        + ',"min-snapshots-to-keep":2}'
+        in append,
+        append,
+    )
+    assert_false('"ref":"main"' in append, append)
+    assert_false('"ref-name":"main"' in append, append)
+
+
+def _branch_writes_on(t: Table, mode: String) raises:
+    """On a 12-row table (ids 0..11, main): append to a new branch, delete
+    and overwrite on it, dynamic partition overwrite on it; main never
+    moves and reads what it read."""
+    var t_ = t.copy()
+    var main_head = t_.metadata.current_snapshot_id
+    var log = len(t_.metadata.snapshot_log)
+    var schema = t_.metadata.schema()
+    var dir = dirname(dirname(t_.metadata_location))
+
+    # The first write to a branch that does not exist creates it from main.
+    var more = List[RecordBatch]()
+    more.append(write_batch(schema, 100, 3))
+    _ = t_.append(more, branch="dev")
+    var back = Table.load_local(dir)
+    assert_equal(back.metadata.current_snapshot_id, main_head)
+    assert_equal(_ref_of(back.metadata, MAIN_BRANCH).snapshot_id, main_head)
+    assert_equal(len(back.metadata.snapshot_log), log, "only main is logged")
+    var dev = _ref_of(back.metadata, "dev")
+    assert_true(dev.is_branch())
+    var head = back.metadata.snapshot_by_id(dev.snapshot_id)
+    assert_equal(head.parent_snapshot_id, main_head)
+    assert_equal(len(ids_of(back)), 12)
+    var want = _range_ids(0, 12)
+    want.append(100)
+    want.append(101)
+    want.append(102)
+    assert_equal(_ids_on(back, "dev"), want)
+    assert_equal(head.summary_int("total-records", -1), 15)
+
+    # A delete on the branch: found on, and removed from, its head only.
+    var n = back.delete_where('["in","id",[1,101]]', mode, branch="dev")
+    assert_equal(n, 2)
+    back.refresh()
+    assert_equal(back.metadata.current_snapshot_id, main_head)
+    var after = _ids_on(back, "dev")
+    assert_equal(len(after), 13)
+    assert_false(1 in after)
+    assert_false(101 in after)
+    assert_equal(len(ids_of(back)), 12)
+    var dev2 = _ref_of(back.metadata, "dev")
+    assert_equal(
+        back.metadata.snapshot_by_id(dev2.snapshot_id).parent_snapshot_id,
+        dev.snapshot_id,
+    )
+    # A row only the branch has cannot be deleted from main.
+    assert_equal(back.delete_where('["=","id",100]', mode), 0)
+
+    # An overwrite on the branch.
+    var ow = List[RecordBatch]()
+    ow.append(write_batch(schema, 200, 2))
+    _ = back.overwrite(ow, '["<","id",5]', branch="dev")
+    back.refresh()
+    var o = _ids_on(back, "dev")
+    assert_equal(len(o), 13 - 4 + 2)
+    assert_true(200 in o)
+    assert_false(0 in o)
+    assert_equal(len(ids_of(back)), 12)
+
+    # Main moves on its own; the branch does not follow.
+    var dev3 = _ref_of(back.metadata, "dev").snapshot_id
+    var m2 = List[RecordBatch]()
+    m2.append(write_batch(schema, 12, 6))
+    _ = back.append(m2)
+    back.refresh()
+    assert_equal(len(ids_of(back)), 18)
+    assert_equal(back.metadata.current_snapshot().parent_snapshot_id, main_head)
+    assert_equal(_ref_of(back.metadata, "dev").snapshot_id, dev3)
+    assert_false(12 in _ids_on(back, "dev"))
+
+
+def test_write_to_branch() raises:
+    """Append, delete in both modes and overwrite on a branch, v2 and v3."""
+    for version in [2, 3]:
+        for which in range(2):
+            var mode = MODE_MERGE_ON_READ if which == 0 else MODE_COPY_ON_WRITE
+            var t = build_written_table(
+                "branch_write_" + String(version) + "_" + String(which),
+                "unpartitioned",
+                version,
+                2,
+            )
+            _branch_writes_on(t, mode)
+
+
+def test_write_to_branch_dynamic_overwrite_and_refusals() raises:
+    """A dynamic partition overwrite on a branch replaces that branch's
+    partitions only; a write to a tag is refused and writes nothing; an
+    `AppendFiles` can target a branch; a branch keeps its retention."""
+    var t = build_written_table("branch_dyn", "ident", 2, 2)
+    var dir = dirname(dirname(t.metadata_location))
+    var s = _snapshot_ids(t)
+    var m = ManageSnapshots()
+    m.create_branch("dev", s[0])
+    m.set_min_snapshots_to_keep("dev", 4)
+    m.create_tag("v1", s[0])
+    _ = t.manage_snapshots(m)
+    var schema = t.metadata.schema()
+    # ids 100 (eu), 101 (us): on dev (ids 0..5, one file per region) the
+    # eu and us partitions are replaced: ids 0 and 1 go.
+    var batch = List[RecordBatch]()
+    batch.append(write_batch(schema, 100, 2))
+    _ = t.dynamic_partition_overwrite(batch, branch="dev")
+    t.refresh()
+    assert_equal(_ids_on(t, "dev"), [2, 3, 4, 100, 101])
+    assert_equal(len(ids_of(t)), 12)
+    assert_equal(_ref_of(t.metadata, "dev").min_snapshots_to_keep, 4)
+
+    # Writing to a tag: refused before any file is written.
+    var files_before = len(t.io.list(dir))
+    var loc = t.metadata_location
+    with assert_raises(contains="v1 is a tag, not a branch"):
+        _ = t.append(batch, branch="v1")
+    with assert_raises(contains="v1 is a tag, not a branch"):
+        _ = t.delete_where('["=","id",3]', branch="v1")
+    with assert_raises(contains="v1 is a tag, not a branch"):
+        _ = t.overwrite(batch, branch="v1")
+    with assert_raises(contains="v1 is a tag, not a branch"):
+        _ = t.dynamic_partition_overwrite(batch, branch="v1")
+    t.refresh()
+    assert_equal(t.metadata_location, loc)
+    assert_equal(len(t.io.list(dir)), files_before)
+    assert_equal(_ref_of(t.metadata, "v1").snapshot_id, s[0])
+
+    # AppendFiles.to_branch.
+    var tx = t.new_append()
+    tx.to_branch("dev")
+    tx.add(write_batch(schema, 300, 1))
+    _ = tx.commit()
+    t.refresh()
+    assert_true(300 in _ids_on(t, "dev"))
+    assert_false(
+        300 in _sorted_ids(t.scan().select([String("id")]).to_table(), 0)
+    )
+
+
+def test_write_to_branch_concurrent() raises:
+    """Two writers append to one branch from the same start: the second
+    reloads and commits on the first one's snapshot."""
+    var t = build_written_table("branch_race", "unpartitioned", 2, 1)
+    var dir = dirname(dirname(t.metadata_location))
+    var a = Table.load_local(dir)
+    var b = Table.load_local(dir)
+    var schema = a.metadata.schema()
+    var one = List[RecordBatch]()
+    one.append(write_batch(schema, 100, 1))
+    _ = a.append(one, branch="dev")
+    var two = List[RecordBatch]()
+    two.append(write_batch(schema, 200, 1))
+    _ = b.append(two, branch="dev")
+    var back = Table.load_local(dir)
+    var ids = _ids_on(back, "dev")
+    assert_true(100 in ids)
+    assert_true(200 in ids)
+    assert_equal(len(ids), 8)
+    assert_equal(len(ids_of(back)), 6)
+
+
+def test_expire_honours_branch_retention() raises:
+    """`expire_snapshots` keeps what every ref reaches under its own
+    settings, as Java's `RemoveSnapshots`: a branch's
+    `min-snapshots-to-keep` beats the caller's, a tag keeps an otherwise
+    expired snapshot and its files, and a ref past `max-ref-age-ms` goes."""
+    var t = build_written_table("expire_branch", "unpartitioned", 2, 1)
+    var schema = t.metadata.schema()
+    # dev: four snapshots of its own on top of main's first.
+    for k in range(4):
+        var b = List[RecordBatch]()
+        b.append(write_batch(schema, 100 + k, 1))
+        _ = t.append(b, branch="dev")
+    # main: three more, the first of them tagged.
+    for k in range(3):
+        var b = List[RecordBatch]()
+        b.append(write_batch(schema, 6 + k * 6, 6))
+        _ = t.append(b)
+        if k == 0:
+            var tag = ManageSnapshots()
+            tag.create_tag("v1", t.metadata.current_snapshot_id)
+            _ = t.manage_snapshots(tag)
+    t.refresh()
+    var tagged = _ref_of(t.metadata, "v1").snapshot_id
+    var tagged_files = t.scan().use_snapshot(tagged).plan_files()
+    var m = ManageSnapshots()
+    m.set_min_snapshots_to_keep("dev", 3)
+    _ = t.manage_snapshots(m)
+    assert_equal(len(t.metadata.snapshots), 8)
+    # keep_last 1, no age: main keeps its head, dev its last three, the tag
+    # its snapshot; main's first (dev's root, beyond dev's three) and the
+    # snapshot between the tag and main's head go.
+    var done = t.expire_snapshots(-1, 1, False)
+    assert_equal(len(done.expired), 3)
+    t.refresh()
+    assert_equal(len(t.metadata.snapshots), 5)
+    var dev_ids = _ids_on(t, "dev")
+    assert_equal(len(dev_ids), 10)
+    assert_equal(_ids_on(t, "v1"), _range_ids(0, 12))
+    for k in range(len(tagged_files)):
+        assert_true(t.io.exists(tagged_files[k].data_file.file_path))
+    assert_equal(len(ids_of(t)), 24)
+    # The branch's own data files are all still there.
+    var dev_files = t.scan().use_ref("dev").plan_files()
+    for k in range(len(dev_files)):
+        assert_true(t.io.exists(dev_files[k].data_file.file_path))
+
+    # max-snapshot-age-ms on the branch, and max-ref-age-ms on the tag.
+    var age = ManageSnapshots()
+    age.set_min_snapshots_to_keep("dev", 1)
+    age.set_max_snapshot_age_ms("dev", 3600000)
+    age.set_max_ref_age_ms("v1", 1)
+    _ = t.manage_snapshots(age)
+    var p = ExpirePolicy(-1, 1)
+    p.now_ms = t.metadata.last_updated_ms + 1000
+    var gone = t.expire(p)
+    assert_equal(gone.removed_refs, [String("v1")])
+    t.refresh()
+    assert_equal(t.metadata.ref_index("v1"), -1)
+    assert_equal(len(_ids_on(t, "dev")), 10, "younger than an hour: kept")
+    assert_equal(len(ids_of(t)), 24)
+    # A branch past its max-ref-age-ms goes too; main never does.
+    var old = ManageSnapshots()
+    old.set_max_ref_age_ms("dev", 1)
+    old.set_max_ref_age_ms("main", 1)
+    _ = t.manage_snapshots(old)
+    var q = ExpirePolicy(-1, 1)
+    q.now_ms = t.metadata.last_updated_ms + 1000
+    var dropped = t.expire(q)
+    assert_equal(dropped.removed_refs, [String("dev")])
+    t.refresh()
+    assert_equal(len(t.metadata.snapshots), 1)
+    assert_equal(len(ids_of(t)), 24)
+
+
+def _sql_catalog_refs_on(backend: String) raises:
+    var cat = fresh_sql_catalog("refs", backend)
+    cat.create_namespace("db")
+    var schema = Schema.parse(WRITE_SCHEMA)
+    _ = cat.create_table("db", "t", schema)
+    var first = List[RecordBatch]()
+    first.append(write_batch(schema, 0, 6))
+    _ = cat.append("db", "t", first)
+    var t = cat.load_table("db", "t")
+    var s0 = t.metadata.current_snapshot_id
+    var m = ManageSnapshots()
+    m.create_branch("dev")
+    m.create_tag("v1", s0)
+    m.set_max_ref_age_ms("v1", 5000)
+    var after = cat.manage_snapshots("db", "t", m)
+    assert_equal(_ref_of(after.metadata, "v1").max_ref_age_ms, 5000)
+    var more = List[RecordBatch]()
+    more.append(write_batch(schema, 100, 2))
+    _ = cat.append("db", "t", more, branch="dev")
+    _ = cat.delete_where("db", "t", '["=","id",0]', branch="dev")
+    var ow = List[RecordBatch]()
+    ow.append(write_batch(schema, 200, 1))
+    _ = cat.overwrite("db", "t", ow, '["=","id",1]', branch="dev")
+    var back = cat.load_table("db", "t")
+    assert_equal(back.metadata.current_snapshot_id, s0)
+    assert_equal(_ids_on(back, "dev"), [2, 3, 4, 5, 100, 101, 200])
+    assert_equal(_ids_on(back, "main"), _range_ids(0, 6))
+    assert_equal(_ids_on(back, "v1"), _range_ids(0, 6))
+    with assert_raises(contains="v1 is a tag, not a branch"):
+        _ = cat.append("db", "t", more, branch="v1")
+    var again = ManageSnapshots()
+    again.create_tag("v1", s0)
+    with assert_raises(contains="ref v1 already exists"):
+        _ = cat.manage_snapshots("db", "t", again)
+    var ff = ManageSnapshots()
+    ff.fast_forward("main", "dev")
+    ff.drop_tag("v1")
+    _ = cat.manage_snapshots("db", "t", ff)
+    var last = cat.load_table("db", "t")
+    assert_equal(last.metadata.ref_index("v1"), -1)
+    assert_equal(_ids_on(last, "main"), [2, 3, 4, 5, 100, 101, 200])
+    var loc = last.metadata_location
+    _ = cat.manage_snapshots("db", "t", ManageSnapshots())
+    assert_equal(cat.load_table("db", "t").metadata_location, loc)
+
+
+def test_sql_catalog_refs() raises:
+    for backend in sql_catalog_backends():
+        _sql_catalog_refs_on(backend)
+
+
+def test_rest_refs() raises:
+    """Through the mock REST server, which checks every requirement and
+    applies `set-snapshot-ref` and `remove-snapshot-ref` itself — once after
+    a rigged 409, which reloads and re-applies — and refuses a stale
+    request."""
+    if getenv("ICEBERG_TEST_REST", "") == "":
+        print("  (skipped: no ICEBERG_TEST_REST)")
+        return
+    var catalog = rest_write_catalog()
+    var schema = Schema.parse(WRITE_SCHEMA)
+    for which in range(2):
+        var name = String("refs_a") if which == 0 else String(
+            "conflict_once_refs"
+        )
+        _ = catalog.create_table(String("wr"), name, schema)
+        var batches = List[RecordBatch]()
+        batches.append(write_batch(schema, 0, 6))
+        _ = catalog.append(String("wr"), name, batches)
+        var t = catalog.load_table(String("wr"), name)
+        var s0 = t.metadata.current_snapshot_id
+        var m = ManageSnapshots()
+        m.create_branch("dev")
+        m.create_tag("v1", s0)
+        m.set_min_snapshots_to_keep("dev", 2)
+        var after = catalog.manage_snapshots(String("wr"), name, m)
+        assert_equal(_ref_of(after.metadata, "dev").min_snapshots_to_keep, 2)
+        # Writes to the branch: main stays, the branch keeps its retention.
+        var more = List[RecordBatch]()
+        more.append(write_batch(schema, 100, 2))
+        _ = catalog.append(String("wr"), name, more, branch="dev")
+        _ = catalog.delete_where(
+            String("wr"), name, '["=","id",0]', branch="dev"
+        )
+        _ = catalog.overwrite(
+            String("wr"), name, more, '["=","id",1]', branch="new"
+        )
+        var back = catalog.load_table(String("wr"), name)
+        assert_equal(back.metadata.current_snapshot_id, s0)
+        assert_equal(len(back.metadata.snapshot_log), 1)
+        assert_equal(_ids_on(back, "main"), _range_ids(0, 6))
+        assert_equal(_ids_on(back, "dev"), [1, 2, 3, 4, 5, 100, 101])
+        assert_equal(_ids_on(back, "new"), [0, 2, 3, 4, 5, 100, 101])
+        var dev = _ref_of(back.metadata, "dev")
+        assert_equal(dev.min_snapshots_to_keep, 2)
+        with assert_raises(contains="v1 is a tag, not a branch"):
+            _ = catalog.append(String("wr"), name, more, branch="v1")
+        var r = ManageSnapshots()
+        r.rename_branch("new", "renamed")
+        r.drop_tag("v1")
+        r.fast_forward("main", "dev")
+        var renamed = catalog.manage_snapshots(String("wr"), name, r)
+        assert_equal(renamed.metadata.ref_index("new"), -1)
+        assert_equal(renamed.metadata.ref_index("v1"), -1)
+        var last = catalog.load_table(String("wr"), name)
+        assert_equal(last.metadata.current_snapshot_id, dev.snapshot_id)
+        assert_equal(_ids_on(last, "renamed"), [0, 2, 3, 4, 5, 100, 101])
+        assert_equal(_ids_on(last, "main"), [1, 2, 3, 4, 5, 100, 101])
+
+    # A stale request — a ref another writer made meanwhile — is a 409.
+    var stale = catalog.load_table(String("wr"), String("refs_a"))
+    var u = ManageSnapshots()
+    u.create_tag("t1", stale.metadata.current_snapshot_id)
+    _ = catalog.manage_snapshots(String("wr"), String("refs_a"), u)
+    var c = prepare_ref_update(stale.metadata, u)
+    var resp = catalog._commit(
+        String("wr"),
+        String("refs_a"),
+        ref_update_body(String("wr"), String("refs_a"), stale.metadata, c),
+        uuid4(),
+        String("stale ref update"),
+    )
+    assert_equal(resp.status, 409)
+    # ... and through the catalog it re-validates against the winner.
+    with assert_raises(contains="ref t1 already exists"):
+        _ = catalog.manage_snapshots(String("wr"), String("refs_a"), u)

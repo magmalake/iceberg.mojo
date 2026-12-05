@@ -34,7 +34,16 @@ from ..delete import (
 from ..io import FileIO
 from ..json import json_quote, parse_json, substr
 from ..manifest import DataFile
-from ..metadata import MAIN_BRANCH, REF_BRANCH, TableMetadata
+from ..manage_snapshots import (
+    ManageSnapshots,
+    assert_ref_json,
+    branch_state,
+    onto_branch,
+    prepare_ref_update,
+    ref_update_body,
+    set_snapshot_ref_json,
+)
+from ..metadata import MAIN_BRANCH, REF_BRANCH, SnapshotRef, TableMetadata
 from ..schema import Schema
 from ..stats import set_statistics_body, write_table_stats
 from ..transforms import PartitionSpec
@@ -464,11 +473,14 @@ struct RestCatalog(Copyable, Movable):
         data_files: List[DataFile],
         retries: Int = 4,
         spec_id: Int = -1,
+        branch: String = MAIN_BRANCH,
     ) raises -> Table:
         """Commit already-written data files as one append snapshot.
 
         Optimistic concurrency, the way the REST spec defines it: the request
-        carries `assert-table-uuid` and `assert-ref-snapshot-id` for `main`,
+        carries `assert-table-uuid` and `assert-ref-snapshot-id` for `main`
+        (or for `branch`, whose head is then the parent and the only ref that
+        moves; see `iceberg.manage_snapshots`),
         so a server whose `main` has moved answers **409** and this reloads,
         rebuilds the snapshot against the new parent — the data files are
         still valid, only the manifest list has to be rewritten — and tries
@@ -494,12 +506,16 @@ struct RestCatalog(Copyable, Movable):
         )
         var attempt = 0
         while True:
-            var result = prepare_append(
-                loaded.io,
+            var result = onto_branch(
+                prepare_append(
+                    loaded.io,
+                    branch_state(loaded.metadata, branch),
+                    data_files.copy(),
+                    Dict[String, String](),
+                    written_spec,
+                ),
                 loaded.metadata,
-                data_files.copy(),
-                Dict[String, String](),
-                written_spec,
+                branch,
             )
             var body = commit_append_body(
                 namespace, table, loaded.metadata, result
@@ -548,8 +564,10 @@ struct RestCatalog(Copyable, Movable):
         batches: List[RecordBatch],
         mode: String,
         retries: Int,
+        branch: String = MAIN_BRANCH,
     ) raises -> Table:
-        """A delete or an overwrite, committed the way an append is.
+        """A delete or an overwrite, committed the way an append is — to
+        `branch`, planned against its head, when it is not `main`.
 
         The `CommitTableRequest` is identical — one `add-snapshot` and one
         `set-snapshot-ref` behind the same two requirements — because the spec
@@ -564,18 +582,18 @@ struct RestCatalog(Copyable, Movable):
         var attempt = 0
         while True:
             var result: AppendResult
+            var state = branch_state(loaded.metadata, branch)
             if kind == COMMIT_DELETE:
-                result = prepare_delete(
-                    loaded.io, loaded.metadata, filter_dsl, mode
-                )
+                result = prepare_delete(loaded.io, state, filter_dsl, mode)
             elif kind == COMMIT_OVERWRITE:
                 result = prepare_overwrite(
-                    loaded.io, loaded.metadata, batches, filter_dsl
+                    loaded.io, state, batches, filter_dsl
                 )
             else:
                 result = prepare_dynamic_partition_overwrite(
-                    loaded.io, loaded.metadata, batches
+                    loaded.io, state, batches
                 )
+            result = onto_branch(result^, loaded.metadata, branch)
             var body = commit_append_body(
                 namespace, table, loaded.metadata, result
             )
@@ -803,6 +821,68 @@ struct RestCatalog(Copyable, Movable):
             )
             raise err^
 
+    def manage_snapshots(
+        self,
+        namespace: String,
+        table: String,
+        update: ManageSnapshots,
+        retries: Int = 4,
+    ) raises -> Table:
+        """Commit branch and tag changes through the catalog.
+
+        The request asserts the table's uuid and where every ref it touches
+        points, and sends `remove-snapshot-ref` and `set-snapshot-ref` (see
+        `iceberg.manage_snapshots`). A 409 reloads and applies the same
+        changes to the refs that won, refusing them if they no longer make
+        sense there; a 5xx is reported as unknown state. Changes that leave
+        the refs as they are send nothing.
+        """
+        var loaded = self.load_table(namespace, table)
+        var key = uuid4()
+        var attempt = 0
+        while True:
+            var c = prepare_ref_update(loaded.metadata, update)
+            if not c.changed():
+                return loaded^
+            var body = ref_update_body(namespace, table, loaded.metadata, c)
+            var resp = self._commit(
+                namespace, table, body, key, "update refs of " + table
+            )
+            if resp.ok():
+                var out = loaded.copy()
+                var doc = parse_json(resp.text())
+                var loc = doc.opt_string(doc.root, "metadata-location", "")
+                var meta = doc.get(doc.root, "metadata")
+                if meta >= 0 and not doc.is_null(meta):
+                    out.metadata = TableMetadata.from_json(doc, meta)
+                else:
+                    out.metadata = c.metadata.copy()
+                if loc != "":
+                    out.metadata.metadata_file_location = loc
+                    out.metadata_location = loc^
+                return out^
+            if resp.status == 409 and attempt < retries:
+                attempt += 1
+                key = uuid4()
+                loaded = self.load_table(namespace, table)
+                continue
+            if resp.status >= 500:
+                raise Error(
+                    "iceberg: CommitStateUnknown — the ref update of "
+                    + namespace
+                    + "."
+                    + table
+                    + " returned "
+                    + String(resp.status)
+                    + " and may or may not have been applied; reload the"
+                    + " table before retrying: "
+                    + resp.body_excerpt(200)
+                )
+            var err = rest_error(
+                "update refs of " + namespace + "." + table, resp
+            )
+            raise err^
+
     def delete_where(
         self,
         namespace: String,
@@ -810,6 +890,7 @@ struct RestCatalog(Copyable, Movable):
         filter_dsl: String,
         mode: String = String(""),
         retries: Int = 4,
+        branch: String = MAIN_BRANCH,
     ) raises -> Table:
         """`DELETE FROM t WHERE <filter>`, committed through the catalog."""
         return self.commit_change(
@@ -820,6 +901,7 @@ struct RestCatalog(Copyable, Movable):
             List[RecordBatch](),
             mode,
             retries,
+            branch,
         )
 
     def overwrite(
@@ -829,6 +911,7 @@ struct RestCatalog(Copyable, Movable):
         batches: List[RecordBatch],
         filter_dsl: String = String('["true"]'),
         retries: Int = 4,
+        branch: String = MAIN_BRANCH,
     ) raises -> Table:
         """Delete what the filter matches and add `batches`, in one snapshot."""
         return self.commit_change(
@@ -839,6 +922,7 @@ struct RestCatalog(Copyable, Movable):
             batches,
             String(""),
             retries,
+            branch,
         )
 
     def dynamic_partition_overwrite(
@@ -847,6 +931,7 @@ struct RestCatalog(Copyable, Movable):
         table: String,
         batches: List[RecordBatch],
         retries: Int = 4,
+        branch: String = MAIN_BRANCH,
     ) raises -> Table:
         """Replace exactly the partitions the new rows land in."""
         return self.commit_change(
@@ -857,6 +942,7 @@ struct RestCatalog(Copyable, Movable):
             batches,
             String(""),
             retries,
+            branch,
         )
 
     def append(
@@ -865,9 +951,13 @@ struct RestCatalog(Copyable, Movable):
         table: String,
         batches: List[RecordBatch],
         retries: Int = 4,
+        branch: String = MAIN_BRANCH,
     ) raises -> Table:
-        """Write `batches` into the table's location, then commit them."""
+        """Write `batches` into the table's location, then commit them (to
+        `branch` when it is not `main`)."""
         var loaded = self.load_table(namespace, table)
+        # A tag is refused before anything is written.
+        _ = branch_state(loaded.metadata, branch)
         var options = WriteOptions.from_properties(loaded.metadata.properties)
         var files = write_data_files(
             loaded.io,
@@ -879,7 +969,12 @@ struct RestCatalog(Copyable, Movable):
             options,
         )
         return self.commit_append(
-            namespace, table, files, retries, loaded.metadata.default_spec_id
+            namespace,
+            table,
+            files,
+            retries,
+            loaded.metadata.default_spec_id,
+            branch,
         )
 
     def create_table(
@@ -960,9 +1055,11 @@ def commit_append_body(
 
     Two requirements, which together are exactly what an optimistic append
     needs: the table must still be the one we read (`assert-table-uuid`), and
-    `main` must still point where it did when the snapshot's parent was
-    chosen (`assert-ref-snapshot-id`, with a null id when the table has no
-    snapshot yet).
+    the branch the snapshot goes on (`main` unless `result.branch` says
+    otherwise) must still point where it did when the snapshot's parent was
+    chosen (`assert-ref-snapshot-id`, with a null id when it does not exist
+    yet: a table with no snapshot, or a branch this commit creates). The
+    branch keeps its retention settings.
     """
     var snapshot = result.metadata.snapshot_by_id(result.snapshot_id)
     var out = String('{"identifier":{"namespace":[')
@@ -979,27 +1076,25 @@ def commit_append_body(
         + json_quote(current.table_uuid)
         + "}"
     )
-    out += (
-        ',{"type":"assert-ref-snapshot-id","ref":'
-        + json_quote(MAIN_BRANCH)
-        + ',"snapshot-id":'
-    )
-    if current.has_current_snapshot:
-        out += String(current.current_snapshot_id)
-    else:
-        out += "null"
-    out += "}]"
+    out += "," + assert_ref_json(current, result.branch) + "]"
 
+    var head = SnapshotRef(
+        result.branch,
+        result.snapshot_id,
+        REF_BRANCH,
+        0,
+        False,
+        0,
+        False,
+        0,
+        False,
+    )
+    var at = current.ref_index(result.branch)
+    if at >= 0:
+        head = current.refs[at].copy()
+        head.snapshot_id = result.snapshot_id
     out += ',"updates":['
     out += '{"action":"add-snapshot","snapshot":' + snapshot.to_json() + "}"
-    out += (
-        ',{"action":"set-snapshot-ref","ref-name":'
-        + json_quote(MAIN_BRANCH)
-        + ',"type":'
-        + json_quote(REF_BRANCH)
-        + ',"snapshot-id":'
-        + String(result.snapshot_id)
-        + "}"
-    )
+    out += "," + set_snapshot_ref_json(head)
     out += "]}"
     return out^

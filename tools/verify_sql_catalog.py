@@ -16,7 +16,10 @@ Two directions, both against the same sqlite file:
    And `db.pe`, whose partition spec we changed between two appends:
    PyIceberg's `update_spec` on a scratch table says what the specs must be,
    and PyIceberg reads the rows, with and without a filter on either side
-   of the change.
+   of the change. And `db.br`, with a tag and a branch we made (with
+   retention) and wrote to: PyIceberg must see the refs its own
+   `manage_snapshots()` commits for the same calls, and read each one's
+   rows.
 
 2. **We read what PyIceberg writes.** PyIceberg creates a namespace and
    table in a second sqlite file with a pyarrow append, and this repo's own
@@ -28,7 +31,9 @@ Two directions, both against the same sqlite file:
    the current snapshot without them, in PyIceberg's order, and the first
    snapshot with them. Then PyIceberg changes a table's partition spec
    between appends, and we must read its rows and plan the files PyIceberg
-   plans, with filters on both the old and the new partition sources.
+   plans, with filters on both the old and the new partition sources. Last,
+   PyIceberg makes a tag and a branch with retention and appends to the
+   branch: we must list the refs as PyIceberg does and read each one's rows.
 
 Also checked directly against sqlite (no PyIceberg needed for this part,
 since it is a property of the schema and the guard, not of either client):
@@ -149,7 +154,45 @@ def direction_one(catalog1_db: str, warehouse1: str):
     )
     check_deleted_and_moved(cat)
     check_spec_evolved(cat)
+    check_refs(cat)
     cat.close()
+
+
+def _ref_facts(t):
+    return {name: (str(r.snapshot_ref_type), r.max_ref_age_ms,
+                   r.max_snapshot_age_ms, r.min_snapshots_to_keep)
+            for name, r in t.refs().items()}
+
+
+def _ref_ids(t, name):
+    return sorted(r["id"] for r in t.scan().use_ref(name).to_arrow().to_pylist())
+
+
+def check_refs(cat):
+    """`db.br`: ids 0..5 tagged `t1` (max-ref-age three days), branch `dev`
+    (min-snapshots-to-keep 2) with ids 6..8 added and id 0 deleted, then ids
+    9..11 on main — all through our catalog."""
+    import pyarrow as pa
+
+    br = cat.load_table("db.br")
+    oracle = cat.create_table("db.br_oracle", pa.schema([("id", pa.int64())]))
+    oracle.append(pa.table({"id": pa.array([1], pa.int64())}))
+    s = oracle.current_snapshot().snapshot_id
+    with oracle.manage_snapshots() as ms:
+        ms.create_tag(s, "t1", max_ref_age_ms=3 * 86_400_000)
+        ms.create_branch(s, "dev", min_snapshots_to_keep=2)
+    want = _ref_facts(cat.load_table("db.br_oracle"))
+    cat.drop_table("db.br_oracle")
+    check(_ref_facts(br) == want,
+          f"our refs are what PyIceberg commits: {_ref_facts(br)} != {want}")
+    check(_ref_ids(br, "main") == list(range(6)) + [9, 10, 11],
+          f"main reads {_ref_ids(br, 'main')}")
+    check(_ref_ids(br, "t1") == list(range(6)), f"t1 reads {_ref_ids(br, 't1')}")
+    check(_ref_ids(br, "dev") == list(range(1, 9)), f"dev reads {_ref_ids(br, 'dev')}")
+    dev = br.snapshot_by_id(br.refs()["dev"].snapshot_id)
+    check(br.snapshot_by_id(dev.parent_snapshot_id).parent_snapshot_id
+          == br.refs()["t1"].snapshot_id, "dev branched from main's first snapshot")
+    check(len(br.metadata.snapshot_log) == 2, "only main's two snapshots are logged")
 
 
 def check_spec_evolved(cat):
@@ -510,6 +553,7 @@ def direction_two(catalog2_db: str, warehouse2: str, iceberg_mojo_bin: str):
         "and its rows, `region` included, read as PyIceberg reads them",
     )
     read_spec_evolved(cat, catalog2_db, warehouse2, iceberg_mojo_bin)
+    read_refs(cat, catalog2_db, warehouse2, iceberg_mojo_bin)
     cat.close()
 
 
@@ -584,6 +628,80 @@ def read_spec_evolved(cat, catalog2_db, warehouse2, iceberg_mojo_bin):
                       for f in json.loads(run("files", "--filter", dsl)))
         theirs = sorted(t.file.file_path.replace("file://", "") for t in scan.plan_files())
         check(ours == theirs, f"{label}: we plan the {len(theirs)} files PyIceberg plans")
+
+
+def read_refs(cat, catalog2_db, warehouse2, iceberg_mojo_bin):
+    """PyIceberg tags its first snapshot and branches from it with
+    retention, then appends to the branch; before and after the append we
+    must list the refs as PyIceberg does and read each one's rows as
+    PyIceberg reads them. (PyIceberg's branch append drops the branch's
+    retention settings, which Java keeps; we read whatever it left.)"""
+    import pyarrow as pa
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import DoubleType, LongType, NestedField, StringType
+
+    table = cat.create_table("db2.br", Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "region", StringType(), required=True),
+        NestedField(3, "amount", DoubleType(), required=False),
+    ))
+    table.append(pa.table({
+        "id": pa.array(range(9), type=pa.int64()),
+        "region": pa.array([region_of(i) for i in range(9)]),
+        "amount": pa.array([float(i) * 1.5 for i in range(9)]),
+    }, schema=table.schema().as_arrow()))
+    table = cat.load_table("db2.br")
+    s = table.current_snapshot().snapshot_id
+    with table.manage_snapshots() as ms:
+        ms.create_tag(s, "pt", max_ref_age_ms=86_400_000)
+        ms.create_branch(s, "pb", max_ref_age_ms=7 * 86_400_000,
+                         max_snapshot_age_ms=3_600_000, min_snapshots_to_keep=3)
+    table = cat.load_table("db2.br")
+
+    def run(*args):
+        return subprocess.run(
+            [iceberg_mojo_bin, *args, "--sql", f"sqlite:///{catalog2_db}",
+             "--table", "db2.br", "--warehouse", warehouse2],
+            capture_output=True, text=True, check=True,
+        ).stdout
+
+    def same_refs(table, when):
+        theirs = {r["name"]: r for r in table.inspect.refs().to_pylist()}
+        # `inspect` takes its metadata table's name after the table
+        # argument, which --sql makes a placeholder.
+        ours = {r["name"]: r for r in json.loads(run("inspect", "db2.br", "refs"))}
+        check(sorted(ours) == sorted(theirs) == ["main", "pb", "pt"],
+              f"{when}: we list the refs PyIceberg made: {sorted(ours)}")
+        for name, r in theirs.items():
+            for k in ("snapshot_id", "max_reference_age_in_ms",
+                      "min_snapshots_to_keep", "max_snapshot_age_in_ms"):
+                check(ours[name][k] == r[k],
+                      f"{when}: ref {name}: our {k} {ours[name][k]!r},"
+                      f" PyIceberg's {r[k]!r}")
+            check(ours[name]["type"].lower() == str(r["type"]).lower(),
+                  f"{when}: ref {name}: we see a {ours[name]['type']},"
+                  f" PyIceberg a {r['type']}")
+            reader = csv.reader(io.StringIO(run(
+                "cat", "--ref", name, "--select", "id", "--format", "csv")))
+            next(reader)
+            got = sorted(int(row[0]) for row in reader)
+            want = sorted(x["id"] for x in
+                          table.scan().use_ref(name).to_arrow().to_pylist())
+            check(got == want,
+                  f"{when}: ref {name}: we read {got}, PyIceberg reads {want}")
+        return theirs
+
+    before = same_refs(table, "made")
+    check(before["pb"]["min_snapshots_to_keep"] == 3, "pb carries its retention")
+    table.append(pa.table({
+        "id": pa.array([100, 101], type=pa.int64()),
+        "region": pa.array([region_of(100), region_of(101)]),
+        "amount": pa.array([150.0, 151.5]),
+    }, schema=table.schema().as_arrow()), branch="pb")
+    table = cat.load_table("db2.br")
+    same_refs(table, "appended")
+    check(sorted(x["id"] for x in table.scan().use_ref("pb").to_arrow().to_pylist())
+          == list(range(9)) + [100, 101], "PyIceberg's branch append landed")
 
 
 def main():
