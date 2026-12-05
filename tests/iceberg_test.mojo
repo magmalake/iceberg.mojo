@@ -3230,7 +3230,7 @@ def test_puffin_writer_refuses_an_unknown_codec() raises:
             Int64(-1),
             Int64(-1),
             Span(payload),
-            String("zstd"),
+            String("snappy"),
         )
 
 

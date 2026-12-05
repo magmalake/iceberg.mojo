@@ -55,10 +55,12 @@ from ..metadata import (
     INITIAL_SORT_ORDER_ID,
     INITIAL_SPEC_ID,
     SUPPORTED_FORMAT_VERSION,
+    StatisticsFile,
     TableMetadata,
 )
 from ..scan import TableScan
 from ..schema import Schema
+from ..stats import column_ndv, with_statistics, write_table_stats
 from ..transforms import PartitionSpec, SortOrder
 from ..update_schema import UpdateSchema, prepare_schema_update
 from ..util import now_ms, random_long, uuid4, zero_pad
@@ -666,6 +668,36 @@ struct Table(Copyable, Movable):
                 if attempt > 4:
                     raise e
                 self.refresh()
+
+    def compute_table_stats(
+        mut self, columns: List[String] = List[String]()
+    ) raises -> StatisticsFile:
+        """Sketch the distinct values of `columns` (every top-level primitive
+        column when empty) over the current snapshot, write the Puffin
+        statistics file and commit it as that snapshot's statistics. See
+        `iceberg.stats`. A concurrent commit makes this reload and sketch the
+        snapshot that is current then."""
+        var attempt = 0
+        while True:
+            var stats = write_table_stats(self.io, self.metadata, columns)
+            try:
+                self.commit_metadata(with_statistics(self.metadata, stats))
+            except e:
+                try:
+                    self.io.delete(stats.statistics_path)
+                except:
+                    pass
+                attempt += 1
+                if attempt > 4:
+                    raise e
+                self.refresh()
+                continue
+            return stats^
+
+    def column_ndv(self, name: String) raises -> Int64:
+        """The current snapshot's distinct-value estimate for a column, from
+        its statistics file; -1 when there is none."""
+        return column_ndv(self.io, self.metadata, name)
 
     def expire_snapshots(
         mut self,

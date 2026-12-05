@@ -228,6 +228,13 @@ def _apply_updates(doc, updates):
             doc["location"] = u["location"]
         elif action == "upgrade-format-version":
             doc["format-version"] = u["format-version"]
+        elif action == "set-statistics":
+            st = u["statistics"]
+            if u.get("snapshot-id", st["snapshot-id"]) != st["snapshot-id"]:
+                return "set-statistics: snapshot-id does not match statistics"
+            doc["statistics"] = [
+                e for e in doc.get("statistics", [])
+                if e["snapshot-id"] != st["snapshot-id"]] + [st]
         else:
             return "unsupported update action %r" % action
     return None
