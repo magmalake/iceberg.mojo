@@ -19,6 +19,7 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 - Theta sketches: `compute_table_stats` writes and commits NDV statistics, `column_ndv` reads them, and `apache-datasketches-theta-v1` blobs are decoded (#120).
 - Partition spec evolution: `UpdateSpec` adds, removes and renames partition fields, committed through the filesystem, REST and SQL catalogs (#116).
 - `GlueCatalog` for the AWS Glue Data Catalog, and SigV4 signing for `RestCatalog` (`rest.sigv4-enabled`), tested against local mocks, not AWS (#122).
+- `remove_orphan_files` and `iceberg-mojo remove-orphan-files`: delete files under the table location that no retained snapshot or metadata file references, older than three days, as a dry run unless asked (#91).
 - `list<primitive>` columns through `ColumnBuilder` and `batch_of` (`add_strings`, `add_ints`, `add_floats`, `add_bools`, `add_datums`), the readers `list_at`, `strings_at`, `ints_at`, `floats_at`, `bools_at` (#84).
 
 ## [0.13.3] - 2026-12-02
