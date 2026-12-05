@@ -42,6 +42,7 @@ from ..update_schema import (
     prepare_schema_update,
     schema_update_body,
 )
+from ..update_spec import UpdateSpec, prepare_spec_update, spec_update_body
 from ..util import uuid4
 from ..write import WriteOptions, write_data_files
 from .filesystem import Table
@@ -461,6 +462,7 @@ struct RestCatalog(Copyable, Movable):
         table: String,
         data_files: List[DataFile],
         retries: Int = 4,
+        spec_id: Int = -1,
     ) raises -> Table:
         """Commit already-written data files as one append snapshot.
 
@@ -483,6 +485,12 @@ struct RestCatalog(Copyable, Movable):
         """
         var loaded = self.load_table(namespace, table)
         var key = uuid4()
+        # The spec the files are partitioned by: the default when they were
+        # handed over, unless the caller says which. A retry after a
+        # concurrent spec change keeps it.
+        var written_spec = (
+            spec_id if spec_id >= 0 else loaded.metadata.default_spec_id
+        )
         var attempt = 0
         while True:
             var result = prepare_append(
@@ -490,6 +498,7 @@ struct RestCatalog(Copyable, Movable):
                 loaded.metadata,
                 data_files.copy(),
                 Dict[String, String](),
+                written_spec,
             )
             var body = commit_append_body(
                 namespace, table, loaded.metadata, result
@@ -670,6 +679,67 @@ struct RestCatalog(Copyable, Movable):
             )
             raise err^
 
+    def update_spec(
+        self,
+        namespace: String,
+        table: String,
+        update: UpdateSpec,
+        retries: Int = 4,
+    ) raises -> Table:
+        """Commit partition spec changes through the catalog.
+
+        The request asserts the table's uuid, its last assigned partition
+        field id and its default spec id, and sends `add-spec` +
+        `set-default-spec` (see `iceberg.update_spec`). A 409 reloads and
+        applies the same changes to the spec that won; a 5xx is reported as
+        unknown state. Changes that leave the spec as it is send nothing.
+        """
+        var loaded = self.load_table(namespace, table)
+        var key = uuid4()
+        var attempt = 0
+        while True:
+            var c = prepare_spec_update(loaded.metadata, update)
+            if not c.changed:
+                return loaded^
+            var body = spec_update_body(namespace, table, loaded.metadata, c)
+            var resp = self._commit(
+                namespace, table, body, key, "update spec of " + table
+            )
+            if resp.ok():
+                var out = loaded.copy()
+                var doc = parse_json(resp.text())
+                var loc = doc.opt_string(doc.root, "metadata-location", "")
+                var meta = doc.get(doc.root, "metadata")
+                if meta >= 0 and not doc.is_null(meta):
+                    out.metadata = TableMetadata.from_json(doc, meta)
+                else:
+                    out.metadata = c.metadata.copy()
+                if loc != "":
+                    out.metadata.metadata_file_location = loc
+                    out.metadata_location = loc^
+                return out^
+            if resp.status == 409 and attempt < retries:
+                attempt += 1
+                key = uuid4()
+                loaded = self.load_table(namespace, table)
+                continue
+            if resp.status >= 500:
+                raise Error(
+                    "iceberg: CommitStateUnknown — the spec update of "
+                    + namespace
+                    + "."
+                    + table
+                    + " returned "
+                    + String(resp.status)
+                    + " and may or may not have been applied; reload the"
+                    + " table before retrying: "
+                    + resp.body_excerpt(200)
+                )
+            var err = rest_error(
+                "update spec of " + namespace + "." + table, resp
+            )
+            raise err^
+
     def delete_where(
         self,
         namespace: String,
@@ -745,7 +815,9 @@ struct RestCatalog(Copyable, Movable):
             loaded.metadata.default_sort_order_id,
             options,
         )
-        return self.commit_append(namespace, table, files, retries)
+        return self.commit_append(
+            namespace, table, files, retries, loaded.metadata.default_spec_id
+        )
 
     def create_table(
         mut self,

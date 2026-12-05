@@ -262,9 +262,15 @@ def prepare_append(
     metadata: TableMetadata,
     var data_files: List[DataFile],
     var extra_summary: Dict[String, String],
+    spec_id: Int = -1,
 ) raises -> AppendResult:
     """Write the manifest and manifest list for an append, and build the new
     table metadata. Nothing is committed: the caller persists the metadata.
+
+    `spec_id` is the partition spec the files were written with, -1 for the
+    default spec. A writer that retries after a concurrent commit passes the
+    one it wrote with: if the default spec changed in between, the files
+    still go into a manifest of their own spec.
 
     No data files is an **empty append**, as Java's `AppendFiles` commits
     one: a new `append` snapshot that adds nothing. It writes no manifest;
@@ -274,7 +280,7 @@ def prepare_append(
     once per step can so commit a step that had nothing to write.
     """
     var schema = metadata.schema()
-    var spec = metadata.spec()
+    var spec = metadata.spec() if spec_id < 0 else metadata.spec_by_id(spec_id)
     var v = metadata.format_version
     var snapshot_id = random_long()
     var sequence_number: Int64 = 0

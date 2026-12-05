@@ -28,8 +28,9 @@ from iceberg.batch import (
 from iceberg.values import Datum
 from iceberg.catalog.sql import SqlCatalog
 from iceberg.schema import Schema
-from iceberg.transforms import PartitionSpec
+from iceberg.transforms import PartitionField, PartitionSpec, parse_transform
 from iceberg.update_schema import UpdateSchema
+from iceberg.update_spec import UpdateSpec
 
 
 comptime SCHEMA_JSON = String(
@@ -226,5 +227,28 @@ def main() raises:
     d2.append(make_trimmed_batch(trimmed, 4, 3))
     _ = cat.append("db", "dm", d2)
     print("DELETED_MOVED db.dm " + trimmed.to_json())
+
+    # Partition spec evolution through the catalog: six rows by region,
+    # then `region` removed and `bucket[4](id)` added, then six more.
+    var by_region = PartitionSpec(
+        0,
+        [
+            PartitionField.single(
+                2, 1000, String("region"), parse_transform("identity")
+            )
+        ],
+    )
+    _ = cat.create_table("db", "pe", schema, by_region)
+    var p1 = List[RecordBatch]()
+    p1.append(make_batch(schema, 0, 6))
+    _ = cat.append("db", "pe", p1)
+    var us = UpdateSpec()
+    us.remove_field("region")
+    us.add_field("id", "bucket[4]")
+    var respec = cat.update_spec("db", "pe", us)
+    var p2 = List[RecordBatch]()
+    p2.append(make_batch(schema, 6, 6))
+    _ = cat.append("db", "pe", p2)
+    print("SPEC_EVOLVED db.pe " + respec.metadata.spec().to_json())
 
     print("OK")
