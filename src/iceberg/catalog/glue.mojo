@@ -82,6 +82,7 @@ from ..types import (
     TypeStore,
 )
 from ..update_schema import UpdateSchema, prepare_schema_update
+from ..update_spec import UpdateSpec, prepare_spec_update
 from ..write import WriteOptions, write_data_files
 from .aws import AwsSigner
 from .filesystem import Table, new_table_metadata, read_metadata_file
@@ -1170,6 +1171,30 @@ struct GlueCatalog(Movable):
             var glue = self.get_glue_table(namespace, name)
             var loaded = self._table_of(glue, namespace, name)
             var c = prepare_schema_update(loaded.metadata, update)
+            if not c.changed:
+                return loaded^
+            var done = self._commit(
+                namespace, name, glue, loaded, c.metadata.copy()
+            )
+            if done:
+                return done.take()
+            attempt += 1
+            if attempt > retries:
+                raise self._conflict_error(namespace, name, attempt)
+
+    def update_spec(
+        mut self,
+        namespace: String,
+        name: String,
+        update: UpdateSpec,
+        retries: Int = 4,
+    ) raises -> Table:
+        """Partition spec changes through the same swap."""
+        var attempt = 0
+        while True:
+            var glue = self.get_glue_table(namespace, name)
+            var loaded = self._table_of(glue, namespace, name)
+            var c = prepare_spec_update(loaded.metadata, update)
             if not c.changed:
                 return loaded^
             var done = self._commit(

@@ -45,6 +45,7 @@ from iceberg.json import parse_json
 from iceberg.schema import Schema
 from iceberg.transforms import PartitionSpec
 from iceberg.update_schema import UpdateSchema
+from iceberg.update_spec import UpdateSpec
 from iceberg.util import uuid4
 from iceberg.values import Datum
 
@@ -484,6 +485,30 @@ def test_glue_schema_update_updates_columns() raises:
     assert_equal(
         sd.dump(cols), parse_json(glue_columns_json(after.metadata)).dump_root()
     )
+
+
+def test_glue_spec_update() raises:
+    if _glue_uri() == "":
+        print("SKIP test_glue_spec_update: no ICEBERG_TEST_GLUE")
+        return
+    var cat = _glue()
+    var ns = unique("spec_")
+    cat.create_namespace(ns)
+    var schema = Schema.parse(SCHEMA)
+    _ = cat.create_table(ns, "t", schema)
+    var u = UpdateSpec()
+    u.add_field("region")
+    var after = cat.update_spec(ns, "t", u)
+    assert_equal(len(after.metadata.partition_specs), 2)
+    var back = cat.load_table(ns, "t")
+    assert_equal(back.metadata.default_spec_id, after.metadata.default_spec_id)
+    assert_equal(
+        cat.get_glue_table(ns, "t").metadata_location(),
+        after.metadata_location,
+    )
+    var b = List[RecordBatch]()
+    b.append(make_batch(schema, 0, 6))
+    assert_equal(cat.append(ns, "t", b).scan().to_table().num_rows(), 6)
 
 
 def test_glue_refuses_non_iceberg_table() raises:

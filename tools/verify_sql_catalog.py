@@ -13,6 +13,10 @@ Two directions, both against the same sqlite file:
    between two appends, and `db.dm`, where we deleted and moved columns at
    the top level and inside a struct. PyIceberg's own `update_schema`, run
    on a copy of the original schema, says what `db.dm`'s schema must be.
+   And `db.pe`, whose partition spec we changed between two appends:
+   PyIceberg's `update_spec` on a scratch table says what the specs must be,
+   and PyIceberg reads the rows, with and without a filter on either side
+   of the change.
 
 2. **We read what PyIceberg writes.** PyIceberg creates a namespace and
    table in a second sqlite file with a pyarrow append, and this repo's own
@@ -22,7 +26,9 @@ Two directions, both against the same sqlite file:
    and a struct and renames one, with a file on each side of the change, and
    once more after it deletes and moves columns (a nested one included):
    the current snapshot without them, in PyIceberg's order, and the first
-   snapshot with them.
+   snapshot with them. Then PyIceberg changes a table's partition spec
+   between appends, and we must read its rows and plan the files PyIceberg
+   plans, with filters on both the old and the new partition sources.
 
 Also checked directly against sqlite (no PyIceberg needed for this part,
 since it is a property of the schema and the guard, not of either client):
@@ -142,7 +148,53 @@ def direction_one(catalog1_db: str, warehouse1: str):
         "the first snapshot keeps the schema it was written with",
     )
     check_deleted_and_moved(cat)
+    check_spec_evolved(cat)
     cat.close()
+
+
+def check_spec_evolved(cat):
+    """`db.pe`: ids 0..5 by identity(region), then `region` removed and
+    bucket[4](id) added through our catalog, then ids 6..11."""
+    from pyiceberg.expressions import EqualTo
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import BucketTransform, IdentityTransform
+
+    pe = cat.load_table("db.pe")
+    oracle = cat.create_table(
+        "db.pe_oracle",
+        pe.schemas()[0],
+        partition_spec=PartitionSpec(
+            PartitionField(2, 1000, IdentityTransform(), "region")
+        ),
+    )
+    with oracle.update_spec() as update:
+        update.remove_field("region")
+        update.add_field("id", BucketTransform(4))
+    oracle = cat.load_table("db.pe_oracle")
+
+    def layout(t):
+        return (
+            t.metadata.default_spec_id,
+            t.metadata.last_partition_id,
+            [(s.spec_id, [(f.source_id, f.field_id, str(f.transform), f.name)
+                          for f in s.fields]) for s in t.metadata.partition_specs],
+        )
+
+    check(layout(pe) == layout(oracle),
+          f"our spec change commits PyIceberg's specs: {layout(pe)}")
+    cat.drop_table("db.pe_oracle")
+    got = sorted(
+        (r["id"], r["region"], r["amount"]) for r in pe.scan().to_arrow().to_pylist()
+    )
+    check(got == expected_rows(12), "PyIceberg reads all 12 rows across both specs")
+    eu = sorted(r["id"] for r in pe.scan(row_filter=EqualTo("region", "eu"))
+                .to_arrow().to_pylist())
+    check(eu == [0, 5, 10], f"region = 'eu' reads ids 0, 5, 10 (got {eu})")
+    seven = [r["id"] for r in pe.scan(row_filter=EqualTo("id", 7)).to_arrow().to_pylist()]
+    check(seven == [7], f"id = 7 reads id 7 (got {seven})")
+    specs = sorted(t.file.spec_id for t in pe.scan().plan_files())
+    check(specs == [0] * 5 + [1] * (len(specs) - 5),
+          f"five files of spec 0, the rest of spec 1 ({specs})")
 
 
 def schema_layout(t):
@@ -457,7 +509,81 @@ def direction_two(catalog2_db: str, warehouse2: str, iceberg_mojo_bin: str):
         got == pyiceberg_rows(old),
         "and its rows, `region` included, read as PyIceberg reads them",
     )
+    read_spec_evolved(cat, catalog2_db, warehouse2, iceberg_mojo_bin)
     cat.close()
+
+
+def read_spec_evolved(cat, catalog2_db, warehouse2, iceberg_mojo_bin):
+    """PyIceberg partitions `db2.pe` by identity(region), appends, removes
+    `region` and adds bucket[4](id) and truncate[2](region), appends again.
+    We must read what PyIceberg reads, and plan the files PyIceberg plans,
+    with and without a filter on either side of the change."""
+    import pyarrow as pa
+    from pyiceberg.expressions import AlwaysTrue, EqualTo, GreaterThanOrEqual
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.schema import Schema
+    from pyiceberg.transforms import BucketTransform, IdentityTransform, TruncateTransform
+    from pyiceberg.types import DoubleType, LongType, NestedField, StringType
+
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "region", StringType(), required=True),
+        NestedField(3, "amount", DoubleType(), required=False),
+    )
+    table = cat.create_table(
+        "db2.pe",
+        schema,
+        partition_spec=PartitionSpec(
+            PartitionField(2, 1000, IdentityTransform(), "region")
+        ),
+    )
+
+    def rows(start, n):
+        return pa.table(
+            {
+                "id": pa.array(range(start, start + n), type=pa.int64()),
+                "region": pa.array([region_of(i) for i in range(start, start + n)]),
+                "amount": pa.array([float(i) * 1.5 for i in range(start, start + n)]),
+            },
+            schema=table.schema().as_arrow(),
+        )
+
+    table.append(rows(0, 6))
+    with table.update_spec() as update:
+        update.remove_field("region")
+        update.add_field("id", BucketTransform(4))
+        update.add_field("region", TruncateTransform(2))
+    table = cat.load_table("db2.pe")
+    table.append(rows(6, 8))
+    table = cat.load_table("db2.pe")
+    check(table.metadata.default_spec_id == 1, "PyIceberg committed spec 1")
+
+    def run(*args):
+        return subprocess.run(
+            [iceberg_mojo_bin, args[0], "--sql", f"sqlite:///{catalog2_db}",
+             "--table", "db2.pe", "--warehouse", warehouse2, *args[1:]],
+            capture_output=True, text=True, check=True,
+        ).stdout
+
+    cases = [
+        ("all", AlwaysTrue(), '["true"]'),
+        ("region = 'eu'", EqualTo("region", "eu"), '["=","region","eu"]'),
+        ("id = 7", EqualTo("id", 7), '["=","id",7]'),
+        ("id >= 10", GreaterThanOrEqual("id", 10), '[">=","id",10]'),
+    ]
+    for label, expr, dsl in cases:
+        reader = csv.reader(io.StringIO(run(
+            "cat", "--select", "id,region,amount", "--format", "csv", "--filter", dsl)))
+        next(reader)
+        got = sorted((int(r[0]), r[1], float(r[2])) for r in reader)
+        scan = table.scan(row_filter=expr)
+        want = sorted((r["id"], r["region"], r["amount"]) for r in scan.to_arrow().to_pylist())
+        check(got == want, f"{label}: iceberg-mojo reads PyIceberg's evolved table"
+              f" as PyIceberg does ({len(got)} rows)")
+        ours = sorted(f["data-file-path"].replace("file://", "")
+                      for f in json.loads(run("files", "--filter", dsl)))
+        theirs = sorted(t.file.file_path.replace("file://", "") for t in scan.plan_files())
+        check(ours == theirs, f"{label}: we plan the {len(theirs)} files PyIceberg plans")
 
 
 def main():

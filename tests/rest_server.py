@@ -164,6 +164,12 @@ def _check_requirements(doc, requirements):
         elif kind == "assert-default-spec-id":
             if doc.get("default-spec-id") != r.get("default-spec-id"):
                 return "assert-default-spec-id"
+        elif kind == "assert-last-assigned-partition-id":
+            if doc.get("last-partition-id") != r.get(
+                    "last-assigned-partition-id"):
+                return "assert-last-assigned-partition-id: %r != %r" % (
+                    doc.get("last-partition-id"),
+                    r.get("last-assigned-partition-id"))
     return None
 
 
@@ -187,6 +193,7 @@ def _highest_id(t):
 def _apply_updates(doc, updates):
     """The `TableUpdate` actions a commit from this client can send."""
     last_added = None
+    last_added_spec = None
     for u in updates or []:
         action = u.get("action")
         if action == "add-snapshot":
@@ -231,6 +238,29 @@ def _apply_updates(doc, updates):
                        for s in doc.get("schemas", [])):
                 return "set-current-schema: no schema %r" % sid
             doc["current-schema-id"] = sid
+        elif action == "add-spec":
+            # The server numbers the spec, one past the highest, as Java's
+            # metadata builder does; `last-partition-id` follows its ids.
+            spec = dict(u["spec"])
+            spec["spec-id"] = 1 + max(
+                [s.get("spec-id", 0) for s in doc.get("partition-specs", [])]
+                or [-1])
+            doc["partition-specs"] = doc.get("partition-specs", []) + [spec]
+            doc["last-partition-id"] = max(
+                [doc.get("last-partition-id", 999)]
+                + [f["field-id"] for f in spec.get("fields", [])])
+            last_added_spec = spec["spec-id"]
+        elif action == "set-default-spec":
+            # -1 is "the spec this request just added".
+            sid = u["spec-id"]
+            if sid == -1:
+                if last_added_spec is None:
+                    return "set-default-spec -1 with no add-spec before it"
+                sid = last_added_spec
+            if not any(s.get("spec-id") == sid
+                       for s in doc.get("partition-specs", [])):
+                return "set-default-spec: no spec %r" % sid
+            doc["default-spec-id"] = sid
         elif action == "set-properties":
             doc.setdefault("properties", {}).update(u["updates"])
         elif action == "remove-properties":

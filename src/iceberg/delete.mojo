@@ -623,18 +623,36 @@ def prepare_delete_from(
     var changes = FileChanges()
     var extra = Dict[String, String]()
     if chosen == MODE_MERGE_ON_READ:
+        # Each delete file goes under its data file's spec, which after a
+        # partition spec change need not be the default.
         if metadata.format_version >= 3:
             changes.added_deletes = write_deletion_vectors(
                 io, metadata.location, plans
             )
+            for k in range(len(plans)):
+                if not plans[k].whole_file:
+                    changes.added_delete_specs.append(plans[k].task.spec_id)
         else:
-            changes.added_deletes = write_position_deletes(
-                io,
-                metadata.location,
-                plans,
-                metadata.spec(),
-                WriteOptions.from_properties(metadata.properties),
-            )
+            var spec_ids = List[Int]()
+            for k in range(len(plans)):
+                var sid = plans[k].task.spec_id
+                if not plans[k].whole_file and sid not in spec_ids:
+                    spec_ids.append(sid)
+            for s in range(len(spec_ids)):
+                var group = List[RowDelete]()
+                for k in range(len(plans)):
+                    if plans[k].task.spec_id == spec_ids[s]:
+                        group.append(plans[k].copy())
+                var written = write_position_deletes(
+                    io,
+                    metadata.location,
+                    group,
+                    metadata.spec_by_id(spec_ids[s]),
+                    WriteOptions.from_properties(metadata.properties),
+                )
+                for j in range(len(written)):
+                    changes.added_deletes.append(written[j].copy())
+                    changes.added_delete_specs.append(spec_ids[s])
         # A vector this commit replaces goes; a position delete file does not,
         # because one of those can serve several data files.
         for k in range(len(plans)):
@@ -734,6 +752,20 @@ def prepare_dynamic_partition_overwrite(
     changes.added_data = fresh^
     var scan = TableScan(metadata.copy(), io.copy())
     var tasks = scan.plan_files()
+    for k in range(len(tasks)):
+        # A partition of another spec says nothing about which of the new
+        # rows' partitions its rows are in, so there is no telling which of
+        # its files to replace. Java and PyIceberg refuse this too.
+        if tasks[k].spec_id != metadata.default_spec_id:
+            raise Error(
+                "iceberg: dynamic partition overwrite cannot replace"
+                " partitions while live data files use another partition"
+                " spec (spec "
+                + String(tasks[k].spec_id)
+                + ", the default is "
+                + String(metadata.default_spec_id)
+                + "); use overwrite with a filter instead"
+            )
     for k in range(len(tasks)):
         var key = _partition_key(tasks[k].data_file.partition)
         for j in range(len(keys)):

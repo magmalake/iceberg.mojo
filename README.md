@@ -172,6 +172,8 @@ self-checked — the expected values come from them, never from this code. See
 | **(q′)** Glue catalog — ours and PyIceberg's `GlueCatalog` on the same tables, in turn | PyIceberg 0.11.1 + boto3, against a local Glue mock that verifies every SigV4 signature and enforces `VersionId` (**not AWS**) | ✅ each reads the other's tables cell-exact; three commits by two implementations through one `VersionId` chain; 14 Glue columns identical to PyIceberg's; and, against the mock alone, a stale `VersionId` refused, a rigged conflict retried, a rigged applied-then-500 reported as `CommitStateUnknown` |
 | **(r)** `s3://` write end to end | itself, read back | ✅ create, 2 appends, 12 rows, partition pruning; MinIO verifies every signature |
 | **(s)** Tables **we delete from and overwrite** — rows, snapshots, summaries | PyIceberg **and** DuckDB | ✅ **22 / 22 tables**: merge-on-read and copy-on-write deletes across unpartitioned / identity / bucket[4] / day at v2 and v3, a second delete that merges a vector, a filtered and an unfiltered overwrite, two dynamic partition overwrites, one equality delete — cell-exact both ways |
+| **(s′)** Tables whose **partition spec we changed** between appends — specs, rows, filtered rows, planned files, partition tuples | PyIceberg **and** DuckDB | ✅ **8 / 8 tables** (three specs at v2 and v3; merge-on-read and copy-on-write deletes, a filtered overwrite and an expiry across two specs): specs equal to what PyIceberg's `update_spec` commits, rows and 3 filters each read alike both ways, the files we plan the files PyIceberg plans, and every file's partition tuple PyIceberg's transforms of its rows |
+| **(s″)** We read a table **PyIceberg** changed the partition spec of | PyIceberg | ✅ 4 filters (none, the old partition source, both new ones): the rows PyIceberg reads and the files it plans |
 | **(t)** The **deletion vectors we write** | pyiceberg's own Puffin reader, and zlib for the CRC | ✅ every blob's length, `D1 D3 39 64` magic and CRC-32 checked here; the bitmap decoded by PyIceberg, and every position it names is a row that vanished |
 | **(u)** The **position delete files we write** (v2) | pyarrow + the spec | ✅ sorted by `(file_path, pos)` under ids 2147483546 / 2147483545; every pair points at a row that vanished |
 | **(v)** Manifest maintenance on a delete | fastavro | ✅ every `EXISTING`/`DELETED` entry carries its own `sequence_number`, `file_sequence_number` and (v3) `first_row_id`; every `ADDED` entry leaves them null; no manifest with nothing live survives |
@@ -532,6 +534,65 @@ spec or default sort order uses.
 added and one renamed; columns deleted and moved, nested ones included) and
 has us read tables PyIceberg evolved the same ways.
 
+### Partition spec evolution
+
+`UpdateSpec` records partition spec changes, in the same shape —
+`table.update_spec(u)` on a filesystem table, `update_spec(ns, name, u)` on
+`RestCatalog` and `SqlCatalog`:
+
+```mojo
+from iceberg.update_spec import UpdateSpec
+
+var u = UpdateSpec()
+u.add_field("ts", "day")                   # named ts_day
+u.add_field("id", "bucket[16]", "shard")   # any transform the writer applies
+u.remove_field("region")
+u.rename_field("ts_day", "day")
+var spec = table.update_spec(u)
+```
+
+The semantics are Java's `BaseUpdatePartitionSpec`. The changes are applied
+to the default spec when the commit is prepared, so a commit that loses a race
+re-applies them to the spec that won. New field ids come from
+`last-partition-id` and are never handed to another field; on v2 and later a
+field an earlier spec had (same source, same transform) comes back with its
+old id. A removed field is dropped on v2+ and becomes `void` on v1, whose
+readers number fields by position. A result compatible with a spec the table
+already has makes that one the default again; one compatible with the default
+commits nothing. Through a REST catalog the request asserts
+`assert-table-uuid`, `assert-last-assigned-partition-id` and
+`assert-default-spec-id` and sends `add-spec` + `set-default-spec` `-1`. Refused,
+as Java refuses them: a field with the source and transform of one already
+there, two time transforms of one column in one update, a name used twice or
+one that names another schema column, removing or renaming a missing field
+or one the same update adds, renames or removes, and a transform the source
+type cannot take.
+
+Where PyIceberg 0.11.1 differs, this follows Java: PyIceberg brings an old
+field id back on v2 only, not v3; it moves a field that one update removes
+and adds back to the end, where Java just cancels the removal; and it commits
+a spec with two fields of one name, which Java's builder refuses.
+
+No data file is rewritten. Appends write with the new default spec, and every
+manifest holds one spec's files, with that spec's id and partition summaries
+in the manifest list — a commit retried after a concurrent spec change still
+puts the files it wrote into a manifest of the spec they were written with.
+Reads plan each manifest by its own spec. Delete and overwrite work across
+specs: a merge-on-read delete file goes under its data file's spec (one
+delete manifest per spec), and a copy-on-write rewrite writes with the
+default. `dynamic_partition_overwrite` is **refused** while live data files
+use another spec, as Java and Lakeserve refuse it — a partition of one spec
+says nothing about which partitions of another its rows are in; use
+`overwrite(batches, filter)` there.
+
+`pixi run verify-writes` has PyIceberg and DuckDB read tables whose spec we
+changed between appends — rows, filtered rows and the files PyIceberg plans
+for filters on both sides of the change, with deletes, an overwrite and an
+expiry across specs — and checks every file's partition tuple against
+PyIceberg's own transforms. `pixi run verify-sql-catalog` does the same
+through the SQL catalog and has us read, filter and plan a table PyIceberg
+evolved.
+
 ### Puffin and deletion vectors
 
 `iceberg.puffin` reads a footer (`PFA1`, the little-endian size and flags, the
@@ -727,7 +788,7 @@ PyIceberg's own SigV4 REST client also pass). Glue itself has not been called.
 HTTPS, SigV4 for service `glue` — with the surface of the other catalogs:
 namespaces (Glue databases, one level deep) with properties, list, load,
 create, drop, rename, and the same commit operations (`append`,
-`delete_where`, `overwrite`, `dynamic_partition_overwrite`, `update_schema`).
+`delete_where`, `overwrite`, `dynamic_partition_overwrite`, `update_schema`, `update_spec`).
 
 ```mojo
 from iceberg.catalog.glue import GlueCatalog
@@ -840,7 +901,7 @@ one from the conda `postgresql` package; no Docker).
 | Row lineage across a **copy-on-write** rewrite | A v3 rewrite should carry each row's `_row_id` into the new file; this one assigns fresh ids to rewritten rows. Merge-on-read, which is where v3 wants a delete to go, moves nothing and preserves them exactly. |
 | Removing a position delete *file* when a vector absorbs it | One position delete file can serve several data files, so dropping it would resurrect rows in the others. The superseded *vectors* are removed; a leftover position delete file is inert, because a reader that finds a vector ignores them. |
 | Equality deletes on a partitioned table, or on v3 | One unpartitioned equality delete file applies everywhere; pairing one with a partition tuple needs a caller who knows the data. v3 replaced them with deletion vectors and v4 deprecates writing them. |
-| Partition-spec evolution | `UpdateSchema` adds, renames, deletes, moves, makes optional and promotes columns; a partition spec is fixed at `create_table`. |
+| Dynamic partition overwrite across partition specs | `UpdateSpec` changes a table's spec, and appends, deletes and overwrites work across specs; a dynamic partition overwrite is refused while live files use a spec other than the default, because their partitions cannot be compared with the new rows'. |
 | Writing **format version 1** | The v1 manifest schemas are generated and would be written, but nothing verifies them — v1 has no writers left to check against. v2 and v3 are gated end to end. |
 | A predicate *inside* a list or a map | `a.b > 5` on a struct leaf works; `tags.element = 'x'` is refused, because "the row matches" is not a question a per-row filter can answer about a repeated field. `is null` on the container itself does work. |
 | An `initial-default` that is itself a struct, list or map | A primitive default resolves at any depth, which is the case schema evolution produces. A nested default falls back to null — which is what the spec tells a reader that does not understand a default to do anyway. |
@@ -1295,6 +1356,7 @@ pixi run verify-pg-catalog  # the same, over PostgreSQL
 | `iceberg.commit` | `prepare_commit`, `FileChanges` — a snapshot that adds *and* removes |
 | `iceberg.delete` | `prepare_delete`, `prepare_overwrite`, `write_deletion_vectors`, `write_position_deletes`, `write_equality_deletes` |
 | `iceberg.update_schema` | `UpdateSchema` (`add_column`, `add_nested_column`, `rename_column`, `make_column_optional`, `update_column_type`, `delete_column`, `move_first`, `move_before`, `move_after`, `union_by_name`), `prepare_schema_update`, `schema_update_body` |
+| `iceberg.update_spec` | `UpdateSpec` (`add_field`, `remove_field`, `rename_field`), `prepare_spec_update`, `spec_update_body` |
 | `iceberg.maintain` | `expire_snapshots`, `expire_with_policy`, `ExpirePolicy`, `plan_expiry`, `delete_expired_files`, `ExpireResult` |
 | `iceberg.metadata_log` | `trim_metadata_log`, `write.metadata.previous-versions-max`, `write.metadata.delete-after-commit.enabled` |
 | `iceberg.scan` | `TableScan`, `FileScanTask`, `BatchReader` — `plan_files`, `plan_files_with`, `to_table`, `to_batches`, `to_batch_reader`, `count` |

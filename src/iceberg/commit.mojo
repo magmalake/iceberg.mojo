@@ -136,6 +136,10 @@ struct FileChanges(Copyable, Defaultable, Movable):
 
     var added_data: List[DataFile]
     var added_deletes: List[DataFile]
+    var added_delete_specs: List[Int]
+    """The partition spec of each of `added_deletes`, by position: a
+    position delete or a deletion vector belongs to its data file's spec. A
+    delete file past the end of this list belongs to the default spec."""
     var removed: List[String]
     """Paths of files this snapshot removes — data or delete, either way the
     manifest entry that names them becomes `DELETED`."""
@@ -148,18 +152,21 @@ struct FileChanges(Copyable, Defaultable, Movable):
     def __init__(out self):
         self.added_data = []
         self.added_deletes = []
+        self.added_delete_specs = []
         self.removed = []
         self.removed_files = []
 
     def __init__(out self, *, copy: Self):
         self.added_data = copy.added_data.copy()
         self.added_deletes = copy.added_deletes.copy()
+        self.added_delete_specs = copy.added_delete_specs.copy()
         self.removed = copy.removed.copy()
         self.removed_files = copy.removed_files.copy()
 
     def __init__(out self, *, deinit move: Self):
         self.added_data = move.added_data^
         self.added_deletes = move.added_deletes^
+        self.added_delete_specs = move.added_delete_specs^
         self.removed = move.removed^
         self.removed_files = move.removed_files^
 
@@ -296,6 +303,13 @@ def _distinct_partition_keys(
     return len(seen)
 
 
+def _delete_spec(files: FileChanges, k: Int, default_spec_id: Int) -> Int:
+    """The partition spec added delete file `k` belongs to."""
+    if k < len(files.added_delete_specs):
+        return files.added_delete_specs[k]
+    return default_spec_id
+
+
 def prepare_commit(
     io: FileIO,
     metadata: TableMetadata,
@@ -353,28 +367,43 @@ def prepare_commit(
             )
         )
 
-    # ── the manifest of delete files this commit adds ──────────────────────
+    # ── the manifests of delete files this commit adds ─────────────────────
     #
+    # One per partition spec: a delete file carries its data file's partition,
+    # under its data file's spec, and a manifest is typed by exactly one.
     # A delete manifest never assigns row ids: `first_row_id` is for rows a
     # manifest *adds*, and a deletion vector adds none.
-    if len(files.added_deletes) > 0:
+    var delete_specs = List[Int]()
+    for k in range(len(files.added_deletes)):
+        added_size += files.added_deletes[k].file_size_in_bytes
+        var sid = _delete_spec(files, k, spec.spec_id)
+        var seen = False
+        for j in range(len(delete_specs)):
+            if delete_specs[j] == sid:
+                seen = True
+                break
+        if not seen:
+            delete_specs.append(sid)
+    for s in range(len(delete_specs)):
+        var group = List[DataFile]()
         for k in range(len(files.added_deletes)):
-            added_size += files.added_deletes[k].file_size_in_bytes
+            if _delete_spec(files, k, spec.spec_id) == delete_specs[s]:
+                group.append(files.added_deletes[k].copy())
         var w = write_manifest(
             v,
             schema,
-            spec,
+            metadata.spec_by_id(delete_specs[s]),
             MANIFEST_CONTENT_DELETES,
             snapshot_id,
             sequence_number,
-            _entries_of(files.added_deletes, snapshot_id, sequence_number),
+            _entries_of(group, snapshot_id, sequence_number),
         )
         var path = join_path(dir, uuid4() + "-m0.avro")
         io.write_all(path, Span(w.bytes))
         written_paths.append(path)
         manifests.append(
             w.to_manifest_file(
-                path, spec.spec_id, snapshot_id, sequence_number, 0, False
+                path, delete_specs[s], snapshot_id, sequence_number, 0, False
             )
         )
 
