@@ -144,6 +144,10 @@ verify-sql-catalog = { cmd = "bash tools/verify_sql_catalog.sh" }
 # `SqlCatalog("postgresql+psycopg://…")` — same two catalog tables, same rows,
 # read back cell-exact both ways. Runs under a throwaway server.
 verify-pg-catalog = { cmd = "sh scripts/with-pg-server.sh bash tools/verify_pg_catalog.sh" }
+# The Glue catalog's parity gate: ours and PyIceberg's `GlueCatalog` (boto3)
+# reading and committing to the same tables in turn, against the local Glue
+# mock tests/glue_server.py — never AWS. See tools/verify_glue_catalog.py.
+verify-glue-catalog = { cmd = "bash tools/verify_glue_catalog.sh" }
 fmt = { cmd = "mojo format src tests bench tools" }
 # `mojo format` has no check mode — it rejects `--check`, and there is
 # none among the hidden options either — so the check is: format, then assert the

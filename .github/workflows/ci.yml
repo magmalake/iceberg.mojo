@@ -335,6 +335,15 @@ jobs:
         working-directory: iceberg.mojo
         run: pixi run verify-pg-catalog
 
+      # The Glue catalog's gate: our GlueCatalog and PyIceberg's (boto3, with
+      # `glue.endpoint`) reading and committing to the same tables in turn,
+      # against tests/glue_server.py — a local Glue mock that verifies every
+      # SigV4 signature and enforces VersionId. Nothing reaches AWS. See
+      # tools/verify_glue_catalog.py.
+      - name: Verify the Glue catalog against PyIceberg's
+        working-directory: iceberg.mojo
+        run: pixi run verify-glue-catalog
+
   # Imports: no cycles between modules, and each name imported from the
   # module that defines it (github.com/magmalake/customs).
   customs:
