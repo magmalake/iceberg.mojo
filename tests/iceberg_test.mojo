@@ -10714,3 +10714,817 @@ def test_create_claims_version_zero() raises:
         _ = catalog.create_table(
             String("db"), String("t"), Schema.parse(WRITE_SCHEMA)
         )
+
+
+# ── partition spec evolution: UpdateSpec ───────────────────────────────────
+# The expected specs are what PyIceberg 0.11.1's `UpdateSpec` commits for the
+# same changes on the same table (v1 and v2; it cannot write v3), printed in
+# its own `(source-id, field-id, transform, name)` form. Where Java and
+# PyIceberg differ, the test says so and follows Java.
+
+from iceberg.catalog.filesystem import new_table_metadata
+from iceberg.manifest import (
+    MANIFEST_CONTENT_DATA,
+    MANIFEST_CONTENT_DELETES,
+    ManifestFile,
+    read_manifest_io,
+)
+from iceberg.update_spec import (
+    UpdateSpec,
+    prepare_spec_update,
+    spec_update_body,
+)
+
+
+def _region_spec() raises -> PartitionSpec:
+    return PartitionSpec(
+        0,
+        [
+            PartitionField.single(
+                2, 1000, String("region"), parse_transform("identity")
+            )
+        ],
+    )
+
+
+def _spec_metadata(version: Int) raises -> TableMetadata:
+    """A `WRITE_SCHEMA` table partitioned by `identity(region)`."""
+    return new_table_metadata(
+        String("/nowhere"),
+        Schema.parse(WRITE_SCHEMA),
+        _region_spec(),
+        Dict[String, String](),
+        version,
+    )
+
+
+def _evolve(m: TableMetadata, u: UpdateSpec) raises -> TableMetadata:
+    return prepare_spec_update(m, u).metadata.copy()
+
+
+def _spec_repr(m: TableMetadata) -> String:
+    """The specs as the oracle script printed them."""
+    var out = (
+        "{'default': "
+        + String(m.default_spec_id)
+        + ", 'last': "
+        + String(m.last_partition_id)
+        + ", 'specs': ["
+    )
+    for k in range(len(m.partition_specs)):
+        ref s = m.partition_specs[k]
+        if k > 0:
+            out += ", "
+        out += "[" + String(s.spec_id) + ", ["
+        for j in range(len(s.fields)):
+            ref f = s.fields[j]
+            if j > 0:
+                out += ", "
+            out += (
+                "("
+                + String(f.source_id)
+                + ", "
+                + String(f.field_id)
+                + ", '"
+                + f.transform.raw
+                + "', '"
+                + f.name
+                + "')"
+            )
+        out += "]]"
+    out += "]}"
+    return out^
+
+
+comptime _SPEC0 = "[0, [(2, 1000, 'identity', 'region')]]"
+comptime _SPEC1 = (
+    "[1, [(2, 1000, 'identity', 'region'), (4, 1001, 'day', 'ts_day'),"
+    " (1, 1002, 'bucket[4]', 'id_bucket_4')]]"
+)
+
+
+def _spec_steps(version: Int) raises -> List[TableMetadata]:
+    """Four updates in a row: add day(ts) and bucket[4](id); remove region
+    and rename ts_day; add identity(region) back; remove it again."""
+    var out = List[TableMetadata]()
+    var m = _spec_metadata(version)
+    var a = UpdateSpec()
+    a.add_field("ts", "day")
+    a.add_field("id", "bucket[4]")
+    m = _evolve(m, a)
+    out.append(m.copy())
+    var b = UpdateSpec()
+    b.remove_field("region")
+    b.rename_field("ts_day", "day")
+    m = _evolve(m, b)
+    out.append(m.copy())
+    var c = UpdateSpec()
+    c.add_field("region")
+    m = _evolve(m, c)
+    out.append(m.copy())
+    var d = UpdateSpec()
+    d.remove_field("region")
+    m = _evolve(m, d)
+    out.append(m^)
+    return out^
+
+
+def test_update_spec_v2_as_pyiceberg() raises:
+    """v2: a removed field is dropped, a field brought back keeps its old id
+    (1000), and a result equal to an earlier spec makes that one the default
+    again rather than adding a fifth."""
+    var steps = _spec_steps(2)
+    var spec2 = (
+        "[2, [(4, 1001, 'day', 'day'), (1, 1002, 'bucket[4]', 'id_bucket_4')]]"
+    )
+    var spec3 = (
+        "[3, [(4, 1001, 'day', 'day'), (1, 1002, 'bucket[4]', 'id_bucket_4'),"
+        " (2, 1000, 'identity', 'region')]]"
+    )
+    assert_equal(
+        _spec_repr(steps[0]),
+        "{'default': 1, 'last': 1002, 'specs': ["
+        + _SPEC0
+        + ", "
+        + _SPEC1
+        + "]}",
+    )
+    assert_equal(
+        _spec_repr(steps[1]),
+        "{'default': 2, 'last': 1002, 'specs': ["
+        + _SPEC0
+        + ", "
+        + _SPEC1
+        + ", "
+        + spec2
+        + "]}",
+    )
+    var all = _SPEC0 + ", " + _SPEC1 + ", " + spec2 + ", " + spec3
+    assert_equal(
+        _spec_repr(steps[2]),
+        "{'default': 3, 'last': 1002, 'specs': [" + all + "]}",
+    )
+    assert_equal(
+        _spec_repr(steps[3]),
+        "{'default': 2, 'last': 1002, 'specs': [" + all + "]}",
+    )
+
+
+def test_update_spec_v1_leaves_void() raises:
+    """v1: a removed field stays as `void` under its id, and a field added
+    under a void's name pushes the void aside to `<name>_<id>`."""
+    var steps = _spec_steps(1)
+    var spec2 = (
+        "[2, [(2, 1000, 'void', 'region'), (4, 1001, 'day', 'day'),"
+        " (1, 1002, 'bucket[4]', 'id_bucket_4')]]"
+    )
+    var spec3 = (
+        "[3, [(2, 1000, 'void', 'region_1000'), (4, 1001, 'day', 'day'),"
+        " (1, 1002, 'bucket[4]', 'id_bucket_4'), (2, 1003, 'identity',"
+        " 'region')]]"
+    )
+    var spec4 = (
+        "[4, [(2, 1000, 'void', 'region_1000'), (4, 1001, 'day', 'day'),"
+        " (1, 1002, 'bucket[4]', 'id_bucket_4'), (2, 1003, 'void',"
+        " 'region')]]"
+    )
+    assert_equal(
+        _spec_repr(steps[1]),
+        "{'default': 2, 'last': 1002, 'specs': ["
+        + _SPEC0
+        + ", "
+        + _SPEC1
+        + ", "
+        + spec2
+        + "]}",
+    )
+    assert_equal(
+        _spec_repr(steps[3]),
+        "{'default': 4, 'last': 1003, 'specs': ["
+        + _SPEC0
+        + ", "
+        + _SPEC1
+        + ", "
+        + spec2
+        + ", "
+        + spec3
+        + ", "
+        + spec4
+        + "]}",
+    )
+
+    # Removing region and truncating it in one update, then adding identity
+    # back.
+    var m = _spec_metadata(1)
+    var a = UpdateSpec()
+    a.remove_field("region")
+    a.add_field("region", "truncate[3]")
+    m = _evolve(m, a)
+    var b = UpdateSpec()
+    b.add_field("region")
+    m = _evolve(m, b)
+    assert_equal(
+        _spec_repr(m),
+        "{'default': 2, 'last': 1002, 'specs': ["
+        + _SPEC0
+        + ", [1, [(2, 1000, 'void', 'region'), (2, 1001, 'truncate[3]',"
+        " 'region_trunc_3')]], [2, [(2, 1000, 'void', 'region_1000'), (2,"
+        " 1001, 'truncate[3]', 'region_trunc_3'), (2, 1002, 'identity',"
+        " 'region')]]]}",
+    )
+
+
+def test_update_spec_v3_brings_ids_back_as_java() raises:
+    """v3 brings an old field's id back as v2 does — Java's
+    `recycleOrCreatePartitionField` checks `formatVersion >= 2`. PyIceberg
+    0.11.1 does it only on v2 and would give `region` a new id, 1003."""
+    var steps = _spec_steps(3)
+    var spec3 = steps[2].spec()
+    assert_equal(steps[2].last_partition_id, 1002)
+    assert_equal(spec3.fields[2].name, "region")
+    assert_equal(spec3.fields[2].field_id, 1000)
+    assert_equal(steps[3].default_spec_id, 2)
+
+
+def test_update_spec_accepts_what_pyiceberg_accepts() raises:
+    var m = _spec_metadata(2)
+    # A name given is used; one not given is generated, as PyIceberg does.
+    var named = UpdateSpec()
+    named.add_field("id", "bucket[8]", "shard")
+    named.add_field("ts", "month")
+    assert_equal(
+        _spec_repr(_evolve(m, named)),
+        "{'default': 1, 'last': 1002, 'specs': ["
+        + _SPEC0
+        + ", [1, [(2, 1000, 'identity', 'region'), (1, 1001, 'bucket[8]',"
+        " 'shard'), (4, 1002, 'month', 'ts_month')]]]}",
+    )
+    # identity of a column may carry that column's own name.
+    var same = UpdateSpec()
+    same.add_field("id")
+    assert_equal(
+        _spec_repr(_evolve(m, same)),
+        "{'default': 1, 'last': 1001, 'specs': ["
+        + _SPEC0
+        + ", [1, [(2, 1000, 'identity', 'region'), (1, 1001, 'identity',"
+        " 'id')]]]}",
+    )
+    # Removing a field and adding it back changes nothing at all.
+    var back = UpdateSpec()
+    back.remove_field("region")
+    back.add_field("region")
+    var c = prepare_spec_update(m, back)
+    assert_false(c.changed)
+    assert_equal(
+        _spec_repr(c.metadata),
+        "{'default': 0, 'last': 1000, 'specs': [" + _SPEC0 + "]}",
+    )
+    # Java undoes the removal and renames the field when a new name is
+    # given (PyIceberg would remove it and add it at the end).
+    var renamed = UpdateSpec()
+    renamed.remove_field("region")
+    renamed.add_field("region", "identity", "r")
+    assert_equal(
+        _spec_repr(_evolve(m, renamed)),
+        "{'default': 1, 'last': 1000, 'specs': ["
+        + _SPEC0
+        + ", [1, [(2, 1000, 'identity', 'r')]]]}",
+    )
+    # A field inside a struct is a source like any other.
+    var nested = new_table_metadata(
+        String("/nowhere"),
+        Schema.parse(EVOLVE_SCHEMA),
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        2,
+    )
+    var city = UpdateSpec()
+    city.add_field("addr.city", "truncate[2]")
+    var spec = _evolve(nested, city).spec()
+    assert_equal(spec.fields[0].name, "addr.city_trunc_2")
+    assert_equal(spec.fields[0].source_id, 4)
+    assert_equal(spec.fields[0].field_id, 1000)
+
+
+def test_update_spec_refuses_what_java_refuses() raises:
+    var m = _spec_metadata(2)
+
+    def refuses(m: TableMetadata, u: UpdateSpec, what: String) raises:
+        try:
+            _ = prepare_spec_update(m, u)
+        except:
+            return
+        raise Error("not refused: " + what)
+
+    var dup = UpdateSpec()
+    dup.add_field("region")
+    refuses(m, dup, "a field the spec has")
+    var twice = UpdateSpec()
+    twice.add_field("id", "bucket[4]")
+    twice.add_field("id", "bucket[4]")
+    refuses(m, twice, "the same field added twice")
+    var time = UpdateSpec()
+    time.add_field("ts", "day")
+    time.add_field("ts", "hour")
+    refuses(m, time, "two time transforms of one column")
+    var gone = UpdateSpec()
+    gone.remove_field("nope")
+    refuses(m, gone, "removing a missing field")
+    var gone2 = UpdateSpec()
+    gone2.rename_field("nope", "x")
+    refuses(m, gone2, "renaming a missing field")
+    var new_rm = UpdateSpec()
+    new_rm.add_field("id", "bucket[4]")
+    new_rm.remove_field("id_bucket_4")
+    refuses(m, new_rm, "removing a field this update adds")
+    var new_mv = UpdateSpec()
+    new_mv.add_field("id", "bucket[4]")
+    new_mv.rename_field("id_bucket_4", "b")
+    refuses(m, new_mv, "renaming a field this update adds")
+    var mv_rm = UpdateSpec()
+    mv_rm.rename_field("region", "r")
+    mv_rm.remove_field("region")
+    refuses(m, mv_rm, "rename then remove")
+    var rm_mv = UpdateSpec()
+    rm_mv.remove_field("region")
+    rm_mv.rename_field("region", "r")
+    refuses(m, rm_mv, "remove then rename")
+    var clash = UpdateSpec()
+    clash.add_field("id", "bucket[4]", "region")
+    refuses(m, clash, "a partition name already used")
+    var column = UpdateSpec()
+    column.add_field("id", "bucket[4]", "amount")
+    refuses(m, column, "a schema column's name")
+    var other = UpdateSpec()
+    other.rename_field("region", "id")
+    refuses(m, other, "identity named after another column")
+    var day = UpdateSpec()
+    day.add_field("region", "day")
+    refuses(m, day, "day of a string")
+    var bucket = UpdateSpec()
+    bucket.add_field("ok", "bucket[2]")
+    refuses(m, bucket, "bucket of a boolean")
+    var trunc = UpdateSpec()
+    trunc.add_field("amount", "truncate[2]")
+    refuses(m, trunc, "truncate of a double")
+    var missing = UpdateSpec()
+    missing.add_field("nope")
+    refuses(m, missing, "a missing source column")
+    # Java's builder refuses a name used twice; PyIceberg 0.11.1 commits a
+    # spec with two fields called ts_day.
+    var twin = UpdateSpec()
+    twin.add_field("ts", "day")
+    twin.rename_field("region", "ts_day")
+    refuses(m, twin, "two fields with one name")
+    var bad = UpdateSpec()
+    with assert_raises(contains="unknown partition transform"):
+        bad.add_field("id", "dateint")
+    var zero = UpdateSpec()
+    zero.add_field("id", "bucket[0]")
+    refuses(m, zero, "bucket[0]")
+
+    var nested = new_table_metadata(
+        String("/nowhere"),
+        Schema.parse(EVOLVE_SCHEMA),
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        2,
+    )
+    var in_list = UpdateSpec()
+    in_list.add_field("tags.element.k")
+    refuses(nested, in_list, "a field inside a list")
+    var a_struct = UpdateSpec()
+    a_struct.add_field("addr")
+    refuses(nested, a_struct, "a struct")
+
+
+def test_update_spec_rest_body() raises:
+    """The request Java and PyIceberg send: the three requirements, then
+    `add-spec` and `set-default-spec` -1 — or only `set-default-spec` when an
+    earlier spec comes back."""
+    var m = _spec_metadata(2)
+    m.table_uuid = String("u-1")
+    var u = UpdateSpec()
+    u.add_field("id", "bucket[4]")
+    var c = prepare_spec_update(m, u)
+    var body = spec_update_body(String("db"), String("t"), m, c)
+    assert_true(
+        '"requirements":[{"type":"assert-table-uuid","uuid":"u-1"},'
+        '{"type":"assert-last-assigned-partition-id",'
+        '"last-assigned-partition-id":1000},'
+        '{"type":"assert-default-spec-id","default-spec-id":0}]'
+        in body,
+        body,
+    )
+    assert_true(
+        '"updates":[{"action":"add-spec","spec":{"spec-id":1,"fields":['
+        '{"source-id":2,"field-id":1000,"transform":"identity",'
+        '"name":"region"},{"source-id":1,"field-id":1001,'
+        '"transform":"bucket[4]","name":"id_bucket_4"}]}},'
+        '{"action":"set-default-spec","spec-id":-1}]'
+        in body,
+        body,
+    )
+    var back = UpdateSpec()
+    back.remove_field("id_bucket_4")
+    var r = prepare_spec_update(c.metadata, back)
+    assert_false(r.added)
+    assert_equal(r.spec.spec_id, 0)
+    var body2 = spec_update_body(String("db"), String("t"), c.metadata, r)
+    assert_true(
+        '"updates":[{"action":"set-default-spec","spec-id":0}]' in body2, body2
+    )
+
+
+# ── the write path across a spec change ────────────────────────────────────
+
+
+def _evolved_table(scenario: String, version: Int) raises -> Table:
+    """ids 0..5 under `identity(region)` (spec 0, one file per region), then
+    `region` removed and `day(ts)` and `bucket[4](id)` added (spec 1), then
+    ids 6..17 in two appends."""
+    var t = build_written_table(scenario, "ident", version, 1)
+    var u = UpdateSpec()
+    u.remove_field("region")
+    u.add_field("ts", "day")
+    u.add_field("id", "bucket[4]")
+    var spec = t.update_spec(u)
+    assert_equal(spec.spec_id, 1)
+    assert_equal(t.metadata.default_spec_id, 1)
+    var schema = t.metadata.schema()
+    for b in range(2):
+        var batches = List[RecordBatch]()
+        batches.append(write_batch(schema, 6 + b * 6, 6))
+        _ = t.append(batches)
+    return t^
+
+
+def _manifests_of(t: Table) raises -> List[ManifestFile]:
+    return read_manifest_list_io(
+        t.io, t.metadata.current_snapshot().manifest_list
+    )
+
+
+def _le_int(b: List[UInt8]) -> Int:
+    var v = 0
+    for k in range(len(b)):
+        v |= Int(b[k]) << (8 * k)
+    return v
+
+
+def _sorted_ids(rows: ScanResult, col: Int) raises -> List[Int]:
+    var out = List[Int]()
+    for r in range(rows.num_rows()):
+        out.append(Int(rows.value(r, col).i))
+    sort(out)
+    return out^
+
+
+def test_update_spec_appends_write_the_new_spec() raises:
+    """After the change appends write with spec 1; each manifest holds one
+    spec's files and says which, with partition summaries of that spec."""
+    for version in [2, 3]:
+        var t = _evolved_table("spec_append_v" + String(version), version)
+        var back = Table.load_local(dirname(dirname(t.metadata_location)))
+        assert_equal(back.metadata.default_spec_id, 1)
+        assert_equal(len(back.metadata.partition_specs), 2)
+        assert_equal(back.metadata.last_partition_id, 1002)
+        var manifests = _manifests_of(back)
+        assert_equal(len(manifests), 3)
+        var by_spec = List[Int](length=2, fill=0)
+        for k in range(len(manifests)):
+            ref mf = manifests[k]
+            assert_equal(mf.content, MANIFEST_CONTENT_DATA)
+            by_spec[mf.partition_spec_id] += 1
+            var m = read_manifest_io(back.io, mf.manifest_path, mf)
+            assert_equal(m.partition_spec.spec_id, mf.partition_spec_id)
+            if mf.partition_spec_id == 0:
+                assert_equal(len(mf.partitions), 1)
+                assert_equal(len(m.entries), 5, "one file per region")
+                for e in range(len(m.entries)):
+                    assert_equal(len(m.entries[e].data_file.partition), 1)
+            else:
+                assert_equal(len(mf.partitions), 2)
+                # ts_day spans 2024-01-01 .. 01-03, bucket 0 .. 3 at most.
+                assert_equal(_le_int(mf.partitions[0].lower_bound), 19723)
+                assert_equal(_le_int(mf.partitions[0].upper_bound), 19725)
+                assert_true(_le_int(mf.partitions[1].upper_bound) <= 3)
+                for e in range(len(m.entries)):
+                    assert_equal(len(m.entries[e].data_file.partition), 2)
+        assert_equal(by_spec[0], 1)
+        assert_equal(by_spec[1], 2)
+        assert_equal(back.scan().to_table().num_rows(), 18)
+
+
+def test_update_spec_pruning_on_both_sides() raises:
+    """A predicate on the old partition source prunes the old files by
+    partition and reads the new ones; one on a new source does the reverse.
+    Either way the rows are exactly the ones the generator wrote."""
+    var t = _evolved_table("spec_prune", 2)
+    # region = 'eu': ids 0, 5, 10, 15. Of spec 0 only the eu file is planned.
+    var eu = t.scan().filter('["=","region","eu"]')
+    var tasks = eu.plan_files()
+    var old = 0
+    for k in range(len(tasks)):
+        if tasks[k].spec_id == 0:
+            old += 1
+            assert_equal(tasks[k].data_file.partition[0].s, "eu")
+    assert_equal(old, 1)
+    assert_equal(
+        _sorted_ids(eu.select([String("id")]).to_table(), 0), [0, 5, 10, 15]
+    )
+    # ts before 2024-01-02: the ids with i % 3 == 0. Every spec 1 file
+    # planned is a 2024-01-01 one.
+    var early = t.scan().filter('["<","ts","2024-01-02T00:00:00"]')
+    var et = early.plan_files()
+    var new = 0
+    for k in range(len(et)):
+        if et[k].spec_id == 1:
+            new += 1
+            assert_equal(Int(et[k].data_file.partition[0].i), 19723)
+    assert_true(new > 0)
+    assert_equal(
+        _sorted_ids(early.select([String("id")]).to_table(), 0),
+        [0, 3, 6, 9, 12, 15],
+    )
+    # id = 7: bucket pruning on the new files, metrics on the old.
+    var seven = t.scan().filter('["=","id",7]')
+    assert_equal(_sorted_ids(seven.select([String("id")]).to_table(), 0), [7])
+    var st = seven.plan_files()
+    for k in range(len(st)):
+        assert_equal(st[k].spec_id, 1, "no file of spec 0 holds id 7")
+
+
+def _delete_specs(t: Table) raises -> List[Int]:
+    """The spec of every delete manifest of the current snapshot."""
+    var out = List[Int]()
+    var manifests = _manifests_of(t)
+    for k in range(len(manifests)):
+        if manifests[k].content == MANIFEST_CONTENT_DELETES:
+            var m = read_manifest_io(
+                t.io, manifests[k].manifest_path, manifests[k]
+            )
+            assert_equal(
+                m.partition_spec.spec_id, manifests[k].partition_spec_id
+            )
+            out.append(manifests[k].partition_spec_id)
+    sort(out)
+    return out^
+
+
+def test_update_spec_deletes_across_specs() raises:
+    """A delete whose rows sit in files of both specs: merge-on-read puts
+    each delete file under its data file's spec (a position delete file on
+    v2, a vector on v3), and copy-on-write rewrites both; the rows are right
+    either way, and a later delete and an expiry still work."""
+    for version in [2, 3]:
+        for which in range(2):
+            var mode = MODE_MERGE_ON_READ if which == 0 else MODE_COPY_ON_WRITE
+            var t = _evolved_table(
+                "spec_delete_" + String(version) + "_" + String(which), version
+            )
+            # id 5 shares spec 0's eu file with id 0; id 8 shares a spec 1
+            # file with id 11 (2024-01-03, bucket 3), so neither file goes
+            # whole and both get a delete file under merge-on-read.
+            var n = t.delete_where('["in","id",[5,8]]', mode)
+            assert_equal(n, 2)
+            t.refresh()
+            var ids = ids_of(t)
+            assert_equal(len(ids), 16)
+            assert_false(has_id(ids, 5))
+            assert_false(has_id(ids, 8))
+            assert_true(has_id(ids, 0))
+            assert_true(has_id(ids, 11))
+            var specs = _delete_specs(t)
+            if which == 0:
+                assert_equal(specs, [0, 1])
+            else:
+                assert_equal(len(specs), 0)
+            # The old partition still prunes and reads right.
+            assert_equal(
+                _sorted_ids(
+                    t.scan()
+                    .filter('["=","region","eu"]')
+                    .select([String("id")])
+                    .to_table(),
+                    0,
+                ),
+                [0, 10, 15],
+            )
+            # A second delete over the same files, then an expiry of all but
+            # the last snapshot: the rows stay.
+            _ = t.delete_where('["=","region","eu"]', mode)
+            t.refresh()
+            assert_equal(len(ids_of(t)), 13)
+            var done = t.expire_snapshots(-1, 1, False)
+            assert_true(len(done.expired) > 0)
+            t.refresh()
+            var after = ids_of(t)
+            assert_equal(len(after), 13)
+            assert_false(has_id(after, 10))
+            var live = t.scan().plan_files()
+            for k in range(len(live)):
+                assert_true(t.io.exists(live[k].data_file.file_path))
+                for d in range(len(live[k].delete_files)):
+                    assert_true(t.io.exists(live[k].delete_files[d].file_path))
+
+
+def test_update_spec_overwrite_across_specs() raises:
+    """A filtered overwrite replaces rows in files of both specs; a dynamic
+    partition overwrite is refused while files of spec 0 are live, and works
+    once they are gone."""
+    var t = _evolved_table("spec_overwrite", 2)
+    var schema = t.metadata.schema()
+    var batches = List[RecordBatch]()
+    batches.append(write_batch(schema, 100, 3))
+    with assert_raises(contains="another partition spec"):
+        _ = t.dynamic_partition_overwrite(batches)
+    _ = t.overwrite(batches, '["<","id",8]')
+    t.refresh()
+    var ids = ids_of(t)
+    assert_equal(len(ids), 13, "18 - 8 + 3")
+    assert_false(has_id(ids, 0))
+    assert_true(has_id(ids, 8))
+    assert_true(has_id(ids, 101))
+    # Every file of spec 0 held ids below 6, so none is left.
+    var tasks = t.scan().plan_files()
+    for k in range(len(tasks)):
+        assert_equal(tasks[k].spec_id, 1)
+    var more = List[RecordBatch]()
+    more.append(write_batch(schema, 200, 1))
+    _ = t.dynamic_partition_overwrite(more)
+    t.refresh()
+    assert_true(has_id(ids_of(t), 200))
+
+
+def test_update_spec_concurrent_changes() raises:
+    """Two writers change the spec from the same start: the second reloads
+    and applies its change on top. An append written under spec 0 that
+    commits after the change still lands in a spec 0 manifest."""
+    var t = build_written_table("spec_race", "ident", 2, 1)
+    var dir = dirname(dirname(t.metadata_location))
+    var a = Table.load_local(dir)
+    var b = Table.load_local(dir)
+    var writer = Table.load_local(dir)
+    var ua = UpdateSpec()
+    ua.add_field("id", "bucket[4]")
+    _ = a.update_spec(ua)
+    var ub = UpdateSpec()
+    ub.add_field("ts", "day")
+    var spec = b.update_spec(ub)
+    assert_equal(spec.spec_id, 2)
+    assert_equal(len(spec.fields), 3)
+    assert_equal(spec.fields[1].field_id, 1001)
+    assert_equal(spec.fields[2].field_id, 1002)
+    assert_equal(spec.fields[2].name, "ts_day")
+
+    # `writer` still has spec 0 as its default: its files are partitioned by
+    # region alone, and stay in a manifest of spec 0 after its retry.
+    var batches = List[RecordBatch]()
+    batches.append(write_batch(writer.metadata.schema(), 6, 6))
+    _ = writer.append(batches)
+    var back = Table.load_local(dir)
+    var manifests = _manifests_of(back)
+    assert_equal(len(manifests), 2)
+    for k in range(len(manifests)):
+        assert_equal(manifests[k].partition_spec_id, 0)
+    assert_equal(
+        _sorted_ids(
+            back.scan()
+            .filter('["=","region","us"]')
+            .select([String("id")])
+            .to_table(),
+            0,
+        ),
+        [1, 6, 11],
+    )
+    # Both writers adding the same field: the second one's re-apply finds
+    # it there.
+    var c = Table.load_local(dir)
+    var d = Table.load_local(dir)
+    var uc = UpdateSpec()
+    uc.add_field("id", "truncate[10]")
+    _ = c.update_spec(uc)
+    with assert_raises(contains="duplicate"):
+        _ = d.update_spec(uc)
+    # Nothing to change writes nothing.
+    var loc = back.metadata_location
+    _ = back.update_spec(UpdateSpec())
+    assert_equal(back.metadata_location, loc)
+
+
+def _sql_catalog_update_spec_on(backend: String) raises:
+    var cat = fresh_sql_catalog("spec", backend)
+    cat.create_namespace("db")
+    var schema = Schema.parse(WRITE_SCHEMA)
+    _ = cat.create_table("db", "t", schema, _region_spec())
+    var first = List[RecordBatch]()
+    first.append(write_batch(schema, 0, 6))
+    _ = cat.append("db", "t", first)
+    var u = UpdateSpec()
+    u.remove_field("region")
+    u.add_field("id", "bucket[4]")
+    var after = cat.update_spec("db", "t", u)
+    assert_equal(after.metadata.default_spec_id, 1)
+    var back = cat.load_table("db", "t")
+    assert_equal(back.metadata_location, after.metadata_location)
+    assert_equal(back.metadata.last_partition_id, 1001)
+    var second = List[RecordBatch]()
+    second.append(write_batch(schema, 6, 6))
+    _ = cat.append("db", "t", second)
+    var t = cat.load_table("db", "t")
+    var specs = List[Int]()
+    var manifests = _manifests_of(t)
+    for k in range(len(manifests)):
+        specs.append(manifests[k].partition_spec_id)
+    sort(specs)
+    assert_equal(specs, [0, 1])
+    assert_equal(
+        _sorted_ids(
+            t.scan()
+            .filter('["=","region","eu"]')
+            .select([String("id")])
+            .to_table(),
+            0,
+        ),
+        [0, 5, 10],
+    )
+    var loc = t.metadata_location
+    _ = cat.update_spec("db", "t", UpdateSpec())
+    assert_equal(cat.load_table("db", "t").metadata_location, loc)
+
+
+def test_sql_catalog_update_spec() raises:
+    for backend in sql_catalog_backends():
+        _sql_catalog_update_spec_on(backend)
+
+
+def test_rest_update_spec() raises:
+    """Through the mock REST server, which checks the three requirements and
+    applies `add-spec` and `set-default-spec` -1 itself — once after a rigged
+    409, which reloads and re-applies — and refuses a stale request."""
+    if getenv("ICEBERG_TEST_REST", "") == "":
+        print("  (skipped: no ICEBERG_TEST_REST)")
+        return
+    var catalog = rest_write_catalog()
+    var schema = Schema.parse(WRITE_SCHEMA)
+    for which in range(2):
+        var name = String("spec_evolve_a") if which == 0 else String(
+            "conflict_once_spec"
+        )
+        _ = catalog.create_table(String("wr"), name, schema, _region_spec())
+        var batches = List[RecordBatch]()
+        batches.append(write_batch(schema, 0, 6))
+        _ = catalog.append(String("wr"), name, batches)
+        var u = UpdateSpec()
+        u.add_field("ts", "day")
+        var after = catalog.update_spec(String("wr"), name, u)
+        assert_equal(after.metadata.default_spec_id, 1)
+        var back = catalog.load_table(String("wr"), name)
+        assert_equal(back.metadata.default_spec_id, 1)
+        assert_equal(back.metadata.last_partition_id, 1001)
+        assert_equal(back.metadata.spec().fields[1].name, "ts_day")
+        var more = List[RecordBatch]()
+        more.append(write_batch(schema, 6, 6))
+        _ = catalog.append(String("wr"), name, more)
+        var t = catalog.load_table(String("wr"), name)
+        var manifests = _manifests_of(t)
+        var specs = List[Int]()
+        for k in range(len(manifests)):
+            specs.append(manifests[k].partition_spec_id)
+        sort(specs)
+        assert_equal(specs, [0, 1])
+        assert_equal(
+            _sorted_ids(
+                t.scan()
+                .filter('["<","ts","2024-01-02T00:00:00"]')
+                .select([String("id")])
+                .to_table(),
+                0,
+            ),
+            [0, 3, 6, 9],
+        )
+        # Back to spec 0: an earlier spec is made the default again.
+        var undo = UpdateSpec()
+        undo.remove_field("ts_day")
+        var r = catalog.update_spec(String("wr"), name, undo)
+        assert_equal(r.metadata.default_spec_id, 0)
+        assert_equal(len(r.metadata.partition_specs), 2)
+
+    var stale = catalog.load_table(String("wr"), String("spec_evolve_a"))
+    var u2 = UpdateSpec()
+    u2.add_field("id", "bucket[2]")
+    _ = catalog.update_spec(String("wr"), String("spec_evolve_a"), u2)
+    var u3 = UpdateSpec()
+    u3.add_field("id", "truncate[5]")
+    var c = prepare_spec_update(stale.metadata, u3)
+    var resp = catalog._commit(
+        String("wr"),
+        String("spec_evolve_a"),
+        spec_update_body(
+            String("wr"), String("spec_evolve_a"), stale.metadata, c
+        ),
+        uuid4(),
+        String("stale spec update"),
+    )
+    assert_equal(resp.status, 409)

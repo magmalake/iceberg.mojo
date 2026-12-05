@@ -63,6 +63,7 @@ from ..schema import Schema
 from ..stats import column_ndv, with_statistics, write_table_stats
 from ..transforms import PartitionSpec, SortOrder
 from ..update_schema import UpdateSchema, prepare_schema_update
+from ..update_spec import UpdateSpec, prepare_spec_update
 from ..util import now_ms, random_long, uuid4, zero_pad
 from ..write import WriteOptions, write_data_files
 from .version_lock import (
@@ -773,6 +774,29 @@ struct Table(Copyable, Movable):
                 continue
             return c.schema.copy()
 
+    def update_spec(mut self, update: UpdateSpec) raises -> PartitionSpec:
+        """Commit partition spec changes; returns the new default spec.
+
+        One new metadata file with the new spec appended (or an earlier one
+        made the default again). Appends from then on write with it; files
+        already written keep theirs. A concurrent commit makes this reload
+        and apply the same changes to the spec that is the default then.
+        """
+        var attempt = 0
+        while True:
+            var c = prepare_spec_update(self.metadata, update)
+            if not c.changed:
+                return c.spec.copy()
+            try:
+                self.commit_metadata(c.metadata.copy())
+            except e:
+                attempt += 1
+                if attempt > 4:
+                    raise e
+                self.refresh()
+                continue
+            return c.spec.copy()
+
     def commit(mut self, result: AppendResult) raises:
         """Persist a prepared commit as a new `<V>-<uuid>.metadata.json`."""
         self.commit_metadata(result.metadata.copy())
@@ -935,6 +959,8 @@ struct AppendFiles(Movable):
             self.table.metadata.properties
         )
         var written = self.files.copy()
+        # The spec the files are partitioned by, kept across retries.
+        var spec_id = self.table.metadata.default_spec_id
         if len(self.batches) > 0:
             var more = write_data_files(
                 self.table.io,
@@ -959,6 +985,7 @@ struct AppendFiles(Movable):
                 self.table.metadata,
                 written.copy(),
                 Dict[String, String](),
+                spec_id,
             )
             try:
                 self.table.commit(result)

@@ -29,8 +29,9 @@ from iceberg.types import P_DATE, P_TIME, P_TIMESTAMP, P_TIMESTAMPTZ
 from iceberg.values import Datum, hex_bytes, uuid_bytes
 from iceberg.catalog.sql import SqlCatalog
 from iceberg.schema import Schema
-from iceberg.transforms import PartitionSpec
+from iceberg.transforms import PartitionField, PartitionSpec, parse_transform
 from iceberg.update_schema import UpdateSchema
+from iceberg.update_spec import UpdateSpec
 
 
 comptime SCHEMA_JSON = String(
@@ -313,5 +314,28 @@ def main() raises:
     f2.append(make_defaults_batch(dschema, 3, 2))
     _ = cat.append("db", "defaults", f2)
     print("DEFAULTS db.defaults " + defaulted.to_json())
+
+    # Partition spec evolution through the catalog: six rows by region,
+    # then `region` removed and `bucket[4](id)` added, then six more.
+    var by_region = PartitionSpec(
+        0,
+        [
+            PartitionField.single(
+                2, 1000, String("region"), parse_transform("identity")
+            )
+        ],
+    )
+    _ = cat.create_table("db", "pe", schema, by_region)
+    var p1 = List[RecordBatch]()
+    p1.append(make_batch(schema, 0, 6))
+    _ = cat.append("db", "pe", p1)
+    var us = UpdateSpec()
+    us.remove_field("region")
+    us.add_field("id", "bucket[4]")
+    var respec = cat.update_spec("db", "pe", us)
+    var p2 = List[RecordBatch]()
+    p2.append(make_batch(schema, 6, 6))
+    _ = cat.append("db", "pe", p2)
+    print("SPEC_EVOLVED db.pe " + respec.metadata.spec().to_json())
 
     print("OK")
