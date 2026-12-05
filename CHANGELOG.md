@@ -26,6 +26,10 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 - `delete_where` is planned once and checked against concurrent commits at `write.delete.isolation-level` (default `serializable`, so a concurrent append that can match the filter now refuses it); `overwrite` and `dynamic_partition_overwrite` too when given an `isolation_level` (#119).
 
+### Fixed
+
+- The filesystem catalog creates, commits and loads tables under `s3a://` and `s3n://` warehouses (#135).
+
 ## [0.13.3] - 2026-12-02
 
 ### Changed
