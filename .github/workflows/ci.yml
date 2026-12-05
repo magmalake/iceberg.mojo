@@ -311,6 +311,13 @@ jobs:
         working-directory: iceberg.mojo
         run: pixi run verify-writes
 
+      # Theta sketches against Apache DataSketches' Python bindings, both
+      # directions, and a table's statistics file read back by PyIceberg and
+      # DuckDB. See tools/verify_theta.py.
+      - name: Verify theta sketches and table statistics
+        working-directory: iceberg.mojo
+        run: pixi run verify-theta
+
       # The SQL catalog's own parity gate: writes through our SqlCatalog and
       # reads them back with PyIceberg's, then the other way round, over the
       # same sqlite file both times. See tools/verify_sql_catalog.py.

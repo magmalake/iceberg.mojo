@@ -538,8 +538,9 @@ through roaring.mojo, which verifies the blob's big-endian length, its
 `D1 D3 39 64` magic and its CRC-32. A scan never reads the footer: the delete
 manifest entry already carries `content_offset` and `content_size_in_bytes`,
 and the spec requires them to match it exactly, so the blob is read directly.
-`apache-datasketches-theta-v1` blobs are listed with their metadata (`ndv` and
-all) but their sketches are not decoded.
+`apache-datasketches-theta-v1` blobs are decoded too (`read_theta_sketch`),
+after undoing the blob's `compression-codec` — LZ4 or ZSTD, which is what
+Spark writes them with.
 
 `PuffinWriter` is the other direction. Blobs go into the body as they arrive,
 each recording the offset and length its `BlobMetadata` will claim, and
@@ -549,6 +550,29 @@ compression the format defines. `add_deletion_vector` writes a
 `deletion-vector-v1` blob the one way the spec allows: never compressed,
 `snapshot-id` and `sequence-number` both -1, empty `fields`, and the
 `referenced-data-file` and `cardinality` properties a reader needs.
+`add_theta_sketch` writes a theta blob the way Java's `NDVSketchUtil` does:
+ZSTD, the column's field id, the snapshot, and the `ndv` property.
+
+**Theta sketches and table statistics.** `iceberg.theta` is an Apache
+DataSketches theta sketch — MurmurHash3 x64 128 with the default seed 9001,
+the QuickSelect update sketch at k = 4096, union, and the compact serial
+version 3 layouts (empty, single item, exact, estimation mode) read and
+written. `Table.compute_table_stats(columns)` sketches each column's
+Appendix-D single-value bytes over the current snapshot, as Iceberg's
+`ThetaSketchAgg` hashes them, writes one Puffin statistics file
+(`metadata/<snapshot-id>-<uuid>.stats`) and commits it as that snapshot's
+`statistics`; `RestCatalog.compute_table_stats` sends `set-statistics`.
+`Table.column_ndv(name)` reads the estimate back — the `ndv` property when it
+is there, the sketch otherwise — and `read_column_sketch` returns the sketch
+to union with another engine's. `expire_snapshots` deletes the statistics
+file of a snapshot it expires. `pixi run verify-theta` checks the bytes,
+estimates and unions both ways against DataSketches' own Python bindings,
+the hashes against `mmh3` and PyIceberg's single-value serialization, and
+has PyIceberg and DuckDB read the table after the commit. Not checked:
+Spark or Trino reading our file, or us reading theirs (no JVM here). Spark
+builds its sketches with the Alpha update algorithm rather than QuickSelect,
+so in estimation mode its bytes differ from ours while the format, and the
+union, are the same.
 
 ### Everything under it
 
@@ -735,7 +759,7 @@ one from the conda `postgresql` package; no Docker).
 | Encryption | Neither Parquet modular encryption nor Iceberg's `encryption-keys` are applied. |
 | A *safe* filesystem commit over an object store | There is no atomic create-if-absent on S3, so two writers can both believe they won. The spec says the same; use a REST catalog. |
 | `remote-signing` delegation | `vended-credentials` is implemented; remote signing is not. |
-| Theta sketches | Listed from a Puffin footer, not decoded. |
+| Theta sketches: the bit-packed serial version 4, and statistics through the SQL catalog | Serial version 4 is what datasketches-cpp writes only when asked to compress; Java and Spark write version 3. `compute_table_stats` commits through a filesystem table or a REST catalog. |
 
 ## Performance
 
@@ -1168,7 +1192,9 @@ pixi run verify-pg-catalog  # the same, over PostgreSQL
 | `iceberg.metadata` | `TableMetadata`, `Snapshot`, `SnapshotRef`, snapshot selection |
 | `iceberg.manifest` | `read_manifest_list_io`, `read_manifest_io`, `DataFile` (with `encode`/`decode`), `encode_data_files`, `decode_data_files`, `ManifestCache` |
 | `iceberg.wire` | the byte primitives of `DataFile`'s wire form |
-| `iceberg.puffin` | `PuffinFile`, `PuffinWriter`, `BlobMetadata`, `read_deletion_vector` |
+| `iceberg.puffin` | `PuffinFile`, `PuffinWriter`, `BlobMetadata`, `read_deletion_vector`, `read_theta_sketch` |
+| `iceberg.theta` | `ThetaSketch`, `CompactThetaSketch`, `ThetaUnion`, `murmur3_x64_128` — DataSketches theta sketches |
+| `iceberg.stats` | `write_table_stats`, `with_statistics`, `set_statistics_body`, `column_ndv`, `read_column_sketch` |
 | `iceberg.kernels` | the columnar kernels: `cast_array`, `constant_array`, `filter_array`, `concat_into` |
 | `iceberg.nested` | the same kernels for a struct/list/map tree: `cast_column`, `filter_tree`, `concat_tree`, `cell_json`, `flatten_leaf` |
 | `iceberg.read` | `ScanResult`, `ScanOptions` (`limit`, `lazy`, `prune`, `batch_size`, `num_workers`), `NameMapping`, the metadata columns |

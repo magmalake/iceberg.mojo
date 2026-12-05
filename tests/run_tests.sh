@@ -42,6 +42,7 @@ mkdir -p build
 
 echo "== building tests"
 mojo build tests/iceberg_test.mojo $ICEBERG_INCLUDES -o build/iceberg-test || exit 1
+mojo build tests/theta_test.mojo $ICEBERG_INCLUDES -o build/theta-test || exit 1
 
 # ── PostgreSQL ─────────────────────────────────────────────────────────────
 # The SQL catalog's second backend. One cluster for the whole run; each test
@@ -143,4 +144,7 @@ fi
 
 echo "== running tests"
 ./build/iceberg-test
-exit $?
+status=$?
+echo "== running theta sketch and table statistics tests"
+./build/theta-test || status=1
+exit $status

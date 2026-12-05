@@ -24,18 +24,20 @@ Two ways in, and the difference matters:
 the footer written as plain JSON or as a single LZ4 frame. It is what writes
 the deletion vectors a merge-on-read delete produces.
 
-Only `deletion-vector-v1` is decoded, by roaring.mojo, which verifies the
-blob's magic and CRC-32. `apache-datasketches-theta-v1` blobs are listed with
-their metadata (including the `ndv` property) but their sketches are not
-decoded: that needs the DataSketches Theta format, which nothing in Mojo
-implements and which no reader needs.
+`deletion-vector-v1` blobs are decoded by roaring.mojo, which verifies the
+blob's magic and CRC-32. `apache-datasketches-theta-v1` blobs are decoded by
+`iceberg.theta` (`read_theta_sketch`), after undoing the blob's
+`compression-codec` (Spark writes them ZSTD-compressed), and written by
+`PuffinWriter.add_theta_sketch` with the `ndv` property.
 """
 
 from lz4 import compress_frame, decompress_frame
 from roaring import Bitmap64, decode_iceberg_dv, encode_iceberg_dv
+from zstd import compress as zstd_compress, decompress as zstd_decompress
 
 from .io import FileIO
 from .json import json_quote, parse_json
+from .theta import CompactThetaSketch
 
 
 comptime PUFFIN_MAGIC_0: UInt8 = 0x50
@@ -48,6 +50,8 @@ comptime PUFFIN_FOOTER_TAIL = 12
 
 comptime BLOB_DELETION_VECTOR_V1 = String("deletion-vector-v1")
 comptime BLOB_THETA_V1 = String("apache-datasketches-theta-v1")
+comptime NDV_PROPERTY = String("ndv")
+"""A theta blob's estimate, as a decimal integer string."""
 
 
 def _le32(data: Span[UInt8, _], at: Int) -> Int:
@@ -254,14 +258,32 @@ def read_blob_bytes(
 
 
 def decompress_blob(var data: List[UInt8], codec: String) raises -> List[UInt8]:
-    """Undo a blob's `compression-codec`. Only `lz4` is reachable here: `zstd`
-    is legal in the format but no blob type Iceberg defines uses it, and
-    deletion vectors must omit the codec entirely."""
+    """Undo a blob's `compression-codec`: `lz4` (one LZ4 frame) or `zstd` (one
+    Zstandard frame — what Spark's `compute_table_stats` writes theta sketches
+    with). Deletion vectors must omit the codec entirely."""
     if codec == "" or codec == "none":
         return data^
     if codec == "lz4":
         return decompress_frame(Span(data))
+    if codec == "zstd":
+        return zstd_decompress(Span(data))
     raise Error("iceberg: unsupported Puffin compression codec '" + codec + "'")
+
+
+def read_theta_sketch(
+    io: FileIO, location: String, blob: BlobMetadata
+) raises -> CompactThetaSketch:
+    """Read and decode one `apache-datasketches-theta-v1` blob, compressed or
+    not, as its footer entry describes it."""
+    if blob.type != BLOB_THETA_V1:
+        raise Error(
+            "iceberg: Puffin blob of type '"
+            + blob.type
+            + "' is not a theta sketch"
+        )
+    var raw = read_blob_bytes(io, location, blob.offset, blob.length)
+    var plain = decompress_blob(raw^, blob.compression_codec)
+    return CompactThetaSketch.deserialize(Span(plain))
 
 
 def read_deletion_vector(
@@ -371,9 +393,10 @@ struct PuffinWriter(Movable):
     ) raises -> Int:
         """Append one blob; returns its index in `blobs`.
 
-        `compression_codec` is applied here: `lz4` means a single LZ4 frame,
-        which is the codec Puffin defines for blob payloads. Anything else is
-        refused rather than written under a name a reader would trust.
+        `compression_codec` is applied here: `lz4` means a single LZ4 frame and
+        `zstd` a single Zstandard frame, the two codecs Puffin defines for blob
+        payloads. Anything else is refused rather than written under a name a
+        reader would trust.
         """
         var payload: List[UInt8]
         if compression_codec == "" or compression_codec == "none":
@@ -382,11 +405,13 @@ struct PuffinWriter(Movable):
             compression_codec = String("")
         elif compression_codec == "lz4":
             payload = compress_frame(data)
+        elif compression_codec == "zstd":
+            payload = zstd_compress(data)
         else:
             raise Error(
                 "iceberg: Puffin blob compression codec '"
                 + compression_codec
-                + "' is not one this build writes (lz4, or none)"
+                + "' is not one this build writes (lz4, zstd, or none)"
             )
         var offset = len(self.body)
         self.body.extend(payload^)
@@ -429,6 +454,37 @@ struct PuffinWriter(Movable):
             -1,
             Span(blob),
             String(""),
+            keys^,
+            values^,
+        )
+
+    def add_theta_sketch(
+        mut self,
+        field_id: Int,
+        snapshot_id: Int64,
+        sequence_number: Int64,
+        sketch: CompactThetaSketch,
+        var compression_codec: String = String("zstd"),
+    ) raises -> Int:
+        """One `apache-datasketches-theta-v1` blob for one column, the way
+        Java's `NDVSketchUtil` writes it: the compact sketch, `fields` the
+        column's id, the snapshot it describes, and the `ndv` property — the
+        estimate truncated to an integer. ZSTD-compressed by default, as Spark
+        writes it."""
+        var blob = sketch.serialize()
+        var keys = List[String]()
+        var values = List[String]()
+        keys.append(String(NDV_PROPERTY))
+        values.append(String(sketch.ndv()))
+        var fields = List[Int]()
+        fields.append(field_id)
+        return self.add_blob(
+            String(BLOB_THETA_V1),
+            fields^,
+            snapshot_id,
+            sequence_number,
+            Span(blob),
+            compression_codec^,
             keys^,
             values^,
         )

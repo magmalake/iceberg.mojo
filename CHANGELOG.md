@@ -13,6 +13,7 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 ### Added
 
 - `UpdateSchema.delete_column`, `move_first`, `move_before` and `move_after`, at any depth, with Java's refusals (#117).
+- Theta sketches: `compute_table_stats` writes and commits NDV statistics, `column_ndv` reads them, and `apache-datasketches-theta-v1` blobs are decoded (#120).
 
 ## [0.13.3] - 2026-12-02
 
