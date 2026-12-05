@@ -482,6 +482,8 @@ u.add_nested_column("addr", "zip", "int")        # into a struct
 u.rename_column("amount", "total")
 u.make_column_optional("region")
 u.update_column_type("qty", "long")              # int → long
+u.delete_column("legacy")                        # at any depth: "addr.zip"
+u.move_first("id")                               # or move_before / move_after
 var schema = table.update_schema(u)
 ```
 
@@ -506,13 +508,27 @@ difference instead of promoting — promote explicitly with
 change.
 
 Only compatible changes: added columns are optional (old rows have no value,
-and there is no `initial-default` on the write side), a type change is one of
-the spec's promotions, and nothing is deleted or moved. No data file is
-rewritten — an old file's missing column reads as null, by field id, and a
-promoted one is cast. A scan of the table as it is uses the current schema;
-a scan of a chosen snapshot uses the one it was written with, as in Java and
-PyIceberg. `pixi run verify-sql-catalog` has PyIceberg read a table we
-evolved and has us read one PyIceberg evolved.
+and there is no `initial-default` on the write side), and a type change is
+one of the spec's promotions. No data file is rewritten — an old file's
+missing column reads as null, by field id, and a promoted one is cast. A
+scan of the table as it is uses the current schema; a scan of a chosen
+snapshot uses the one it was written with, as in Java and PyIceberg.
+
+`delete_column`, `move_first`, `move_before` and `move_after` work at any
+depth, a list's element struct and a map's value struct included. A deleted
+column is just no longer read: its id is never reused (`last-column-id` does
+not go down), a scan of an older snapshot still returns it, and
+`schema.name-mapping.default` keeps its name. They refuse what Java's and
+PyIceberg's `UpdateSchema` refuse — a missing field, a column the same
+update also renames, promotes, makes optional or adds to, a change to a
+column after deleting it, an identifier field, a list element or map key or
+value, and a move relative to itself or to a field of another struct — and,
+as Java does (PyIceberg does not), deleting a column the current partition
+spec or default sort order uses.
+
+`pixi run verify-sql-catalog` has PyIceberg read tables we evolved (a column
+added and one renamed; columns deleted and moved, nested ones included) and
+has us read tables PyIceberg evolved the same ways.
 
 ### Puffin and deletion vectors
 
@@ -710,7 +726,7 @@ one from the conda `postgresql` package; no Docker).
 | Row lineage across a **copy-on-write** rewrite | A v3 rewrite should carry each row's `_row_id` into the new file; this one assigns fresh ids to rewritten rows. Merge-on-read, which is where v3 wants a delete to go, moves nothing and preserves them exactly. |
 | Removing a position delete *file* when a vector absorbs it | One position delete file can serve several data files, so dropping it would resurrect rows in the others. The superseded *vectors* are removed; a leftover position delete file is inert, because a reader that finds a vector ignores them. |
 | Equality deletes on a partitioned table, or on v3 | One unpartitioned equality delete file applies everywhere; pairing one with a partition tuple needs a caller who knows the data. v3 replaced them with deletion vectors and v4 deprecates writing them. |
-| Partition-spec evolution, and deleting or moving columns | `UpdateSchema` adds, renames, makes optional and promotes; a partition spec is fixed at `create_table`. |
+| Partition-spec evolution | `UpdateSchema` adds, renames, deletes, moves, makes optional and promotes columns; a partition spec is fixed at `create_table`. |
 | Writing **format version 1** | The v1 manifest schemas are generated and would be written, but nothing verifies them — v1 has no writers left to check against. v2 and v3 are gated end to end. |
 | A predicate *inside* a list or a map | `a.b > 5` on a struct leaf works; `tags.element = 'x'` is refused, because "the row matches" is not a question a per-row filter can answer about a repeated field. `is null` on the container itself does work. |
 | An `initial-default` that is itself a struct, list or map | A primitive default resolves at any depth, which is the case schema evolution produces. A nested default falls back to null — which is what the spec tells a reader that does not understand a default to do anyway. |
@@ -1162,7 +1178,7 @@ pixi run verify-pg-catalog  # the same, over PostgreSQL
 | `iceberg.append` | `prepare_append`, `AppendResult`, metadata file naming |
 | `iceberg.commit` | `prepare_commit`, `FileChanges` — a snapshot that adds *and* removes |
 | `iceberg.delete` | `prepare_delete`, `prepare_overwrite`, `write_deletion_vectors`, `write_position_deletes`, `write_equality_deletes` |
-| `iceberg.update_schema` | `UpdateSchema` (`add_column`, `add_nested_column`, `rename_column`, `make_column_optional`, `update_column_type`, `union_by_name`), `prepare_schema_update`, `schema_update_body` |
+| `iceberg.update_schema` | `UpdateSchema` (`add_column`, `add_nested_column`, `rename_column`, `make_column_optional`, `update_column_type`, `delete_column`, `move_first`, `move_before`, `move_after`, `union_by_name`), `prepare_schema_update`, `schema_update_body` |
 | `iceberg.maintain` | `expire_snapshots`, `expire_with_policy`, `ExpirePolicy`, `plan_expiry`, `delete_expired_files`, `ExpireResult` |
 | `iceberg.metadata_log` | `trim_metadata_log`, `write.metadata.previous-versions-max`, `write.metadata.delete-after-commit.enabled` |
 | `iceberg.scan` | `TableScan`, `FileScanTask`, `BatchReader` — `plan_files`, `plan_files_with`, `to_table`, `to_batches`, `to_batch_reader`, `count` |

@@ -19,7 +19,12 @@ from std.sys import argv
 
 from parquet import RecordBatch
 
-from iceberg.batch import ColumnBuilder, batch_of
+from iceberg.batch import (
+    ColumnBuilder,
+    NestedBuilder,
+    batch_of,
+    batch_of_columns,
+)
 from iceberg.values import Datum
 from iceberg.catalog.sql import SqlCatalog
 from iceberg.schema import Schema
@@ -68,6 +73,67 @@ def make_evolved_batch(
         total.add(Datum.double_(Float64(i) * 1.5))
         note.add(Datum.string_("n" + String(i)))
     return batch_of([ids^, region^, total^, note^])
+
+
+comptime GEO_SCHEMA_JSON = String(
+    '{"schema-id":0,"type":"struct","fields":['
+    '{"id":1,"name":"id","required":true,"type":"long"},'
+    '{"id":2,"name":"region","required":true,"type":"string"},'
+    '{"id":3,"name":"amount","required":false,"type":"double"},'
+    '{"id":4,"name":"geo","required":false,"type":{"type":"struct","fields":['
+    '{"id":5,"name":"lat","required":false,"type":"double"},'
+    '{"id":6,"name":"lon","required":false,"type":"double"},'
+    '{"id":7,"name":"alt","required":false,"type":"double"}]}}]}'
+)
+
+
+def geo_json(i: Int, with_alt: Bool) -> String:
+    """Row `i`'s `geo`: lat `i`, lon `-i`, alt `10 i` — field order does not
+    matter to the builder, which matches by name."""
+    var out = '{"lat":' + String(Float64(i)) + ',"lon":' + String(Float64(-i))
+    if with_alt:
+        out += ',"alt":' + String(Float64(i * 10))
+    return out + "}"
+
+
+def make_geo_batch(schema: Schema, start: Int, n: Int) raises -> RecordBatch:
+    """`db.dm`'s first rows, in the schema it was created with."""
+    var ids = ColumnBuilder.of(schema, 1)
+    var region = ColumnBuilder.of(schema, 2)
+    var amount = ColumnBuilder.of(schema, 3)
+    var geo = NestedBuilder.of(schema, 4)
+    for k in range(n):
+        var i = start + k
+        ids.add(Datum.long_(Int64(i)))
+        region.add(Datum.string_(region_of(i)))
+        amount.add(Datum.double_(Float64(i) * 1.5))
+        geo.add(geo_json(i, True))
+    return batch_of_columns(
+        [
+            ids.build_tree(),
+            region.build_tree(),
+            amount.build_tree(),
+            geo.build(),
+        ]
+    )
+
+
+def make_trimmed_batch(
+    schema: Schema, start: Int, n: Int
+) raises -> RecordBatch:
+    """`db.dm`'s rows after `amount` and `geo.alt` were deleted and `region`
+    and `geo.lon` moved first: `region`, `id`, `geo` {`lon`, `lat`}."""
+    var region = ColumnBuilder.of(schema, 2)
+    var ids = ColumnBuilder.of(schema, 1)
+    var geo = NestedBuilder.of(schema, 4)
+    for k in range(n):
+        var i = start + k
+        region.add(Datum.string_(region_of(i)))
+        ids.add(Datum.long_(Int64(i)))
+        geo.add(geo_json(i, False))
+    return batch_of_columns(
+        [region.build_tree(), ids.build_tree(), geo.build()]
+    )
 
 
 def main() raises:
@@ -140,5 +206,25 @@ def main() raises:
     e2.append(make_evolved_batch(evolved_schema, 4, 3))
     _ = cat.append("db", "evo", e2)
     print("EVOLVED db.evo " + evolved_schema.to_json())
+
+    # Deleting and moving columns, at the top and inside a struct: four rows,
+    # then `amount` and `geo.alt` deleted, `region` moved first and `geo.lon`
+    # before `geo.lat`, then three rows in that layout. PyIceberg must read
+    # the new layout now and the old one at the first snapshot.
+    var geo_schema = Schema.parse(GEO_SCHEMA_JSON)
+    _ = cat.create_table("db", "dm", geo_schema)
+    var d1 = List[RecordBatch]()
+    d1.append(make_geo_batch(geo_schema, 0, 4))
+    _ = cat.append("db", "dm", d1)
+    var dm = UpdateSchema()
+    dm.delete_column("amount")
+    dm.delete_column("geo.alt")
+    dm.move_first("region")
+    dm.move_before("geo.lon", "geo.lat")
+    var trimmed = cat.update_schema("db", "dm", dm).metadata.schema()
+    var d2 = List[RecordBatch]()
+    d2.append(make_trimmed_batch(trimmed, 4, 3))
+    _ = cat.append("db", "dm", d2)
+    print("DELETED_MOVED db.dm " + trimmed.to_json())
 
     print("OK")

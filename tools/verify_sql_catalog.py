@@ -10,14 +10,19 @@ Two directions, both against the same sqlite file:
    the namespace, list the (renamed) table, load it, and read the rows back
    cell-exact — plus confirm the drop and the namespace property landed,
    and read `db.evo`, whose schema we evolved (a column added, one renamed)
-   between two appends.
+   between two appends, and `db.dm`, where we deleted and moved columns at
+   the top level and inside a struct. PyIceberg's own `update_schema`, run
+   on a copy of the original schema, says what `db.dm`'s schema must be.
 
 2. **We read what PyIceberg writes.** PyIceberg creates a namespace and
    table in a second sqlite file with a pyarrow append, and this repo's own
    `iceberg-mojo cat --sql` reads it back — checked here by shelling out to
    the CLI binary and comparing its CSV output to what PyIceberg says the
    table holds — then again after PyIceberg's `update_schema` adds a column
-   and a struct and renames one, with a file on each side of the change.
+   and a struct and renames one, with a file on each side of the change, and
+   once more after it deletes and moves columns (a nested one included):
+   the current snapshot without them, in PyIceberg's order, and the first
+   snapshot with them.
 
 Also checked directly against sqlite (no PyIceberg needed for this part,
 since it is a property of the schema and the guard, not of either client):
@@ -29,6 +34,7 @@ Usage: verify_sql_catalog.py <catalog1.db> <warehouse1> <catalog2.db> \\
 """
 import csv
 import io
+import json
 import os
 import sqlite3
 import subprocess
@@ -135,7 +141,109 @@ def direction_one(catalog1_db: str, warehouse1: str):
         [f.name for f in old.projection().fields] == ["id", "region", "amount"],
         "the first snapshot keeps the schema it was written with",
     )
+    check_deleted_and_moved(cat)
     cat.close()
+
+
+def schema_layout(t):
+    """Every field, element, key and value as (path, id), depth first."""
+    from pyiceberg.types import ListType, MapType, StructType
+
+    out = []
+
+    def walk(ty, prefix):
+        if isinstance(ty, StructType):
+            for f in ty.fields:
+                out.append((prefix + f.name, f.field_id))
+                walk(f.field_type, prefix + f.name + ".")
+        elif isinstance(ty, ListType):
+            out.append((prefix + "element", ty.element_id))
+            walk(ty.element_type, prefix + "element.")
+        elif isinstance(ty, MapType):
+            out.append((prefix + "key", ty.key_id))
+            out.append((prefix + "value", ty.value_id))
+            walk(ty.value_type, prefix + "value.")
+
+    walk(t, "")
+    return out
+
+
+def check_deleted_and_moved(cat):
+    """`db.dm`: `amount` and `geo.alt` deleted, `region` moved first and
+    `geo.lon` before `geo.lat`, by us. PyIceberg applies the same four
+    changes to the same starting schema in a scratch table; the two results
+    must agree field for field, id for id, in order."""
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import DoubleType, LongType, NestedField, StringType
+    from pyiceberg.types import StructType
+
+    dm = cat.load_table("db.dm")
+    first = dm.metadata.snapshots[0].snapshot_id
+    original = dm.schemas()[dm.metadata.snapshots[0].schema_id]
+    want_original = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "region", StringType(), required=True),
+        NestedField(3, "amount", DoubleType(), required=False),
+        NestedField(
+            4,
+            "geo",
+            StructType(
+                NestedField(5, "lat", DoubleType(), required=False),
+                NestedField(6, "lon", DoubleType(), required=False),
+                NestedField(7, "alt", DoubleType(), required=False),
+            ),
+            required=False,
+        ),
+    )
+    check(
+        schema_layout(original.as_struct())
+        == schema_layout(want_original.as_struct()),
+        "db.dm started from the schema PyIceberg's oracle starts from",
+    )
+    oracle = cat.create_table("db.dm_oracle", want_original)
+    with oracle.update_schema() as update:
+        update.delete_column("amount")
+        update.delete_column("geo.alt")
+        update.move_first("region")
+        update.move_before("geo.lon", "geo.lat")
+    oracle = cat.load_table("db.dm_oracle")
+    got = schema_layout(dm.schema().as_struct())
+    want = schema_layout(oracle.schema().as_struct())
+    check(got == want, f"our delete+move gives PyIceberg's schema: {got}")
+    check(
+        dm.metadata.last_column_id == oracle.metadata.last_column_id == 7,
+        "last-column-id stays at 7: deleting gives back no id",
+    )
+    check(len(dm.metadata.schemas) == 2, "the delete+move added one schema")
+    cat.drop_table("db.dm_oracle")
+
+    rows = dm.scan().to_arrow()
+    check(
+        rows.column_names == ["region", "id", "geo"],
+        f"PyIceberg reads the new column order, without `amount` ({rows.column_names})",
+    )
+    got = sorted(
+        (r["id"], r["region"], tuple(r["geo"].items())) for r in rows.to_pylist()
+    )
+    want = [
+        (i, region_of(i), (("lon", float(-i)), ("lat", float(i))))
+        for i in range(7)
+    ]
+    check(got == want, "every row reads back, `geo` as {lon, lat}, cell-exact")
+
+    old = dm.scan(snapshot_id=first).to_arrow()
+    check(
+        old.column_names == ["id", "region", "amount", "geo"],
+        "the first snapshot still has `amount`, in the old order",
+    )
+    got = sorted(
+        (r["id"], r["amount"], tuple(r["geo"].items())) for r in old.to_pylist()
+    )
+    want = [
+        (i, float(i) * 1.5, (("lat", float(i)), ("lon", float(-i)), ("alt", float(i * 10))))
+        for i in range(4)
+    ]
+    check(got == want, "the deleted columns' values are all still there")
 
 
 def direction_two(catalog2_db: str, warehouse2: str, iceberg_mojo_bin: str):
@@ -259,6 +367,95 @@ def direction_two(catalog2_db: str, warehouse2: str, iceberg_mojo_bin: str):
         got == want,
         "iceberg-mojo reads PyIceberg's evolved table: null `note` and `geo`"
         f" in the old file, the renamed `total` by id (got {got[-3:]})",
+    )
+
+    # Deleting and moving columns, committed by PyIceberg: `region` deleted,
+    # `note` moved first, `geo.lon` added and moved before `geo.lat`; two more
+    # rows; then `geo.lat` deleted. We must read the current snapshot without
+    # the deleted columns, in PyIceberg's order and with PyIceberg's values,
+    # and the first snapshot with `region`.
+    first = table.metadata.snapshots[0].snapshot_id
+    with table.update_schema() as update:
+        update.delete_column("region")
+        update.move_first("note")
+        update.add_column(("geo", "lon"), DoubleType())
+        update.move_before("geo.lon", "geo.lat")
+    table = cat.load_table("db2.pt")
+    more = pa.table(
+        {
+            "note": pa.array(["n11", None], type=pa.string()),
+            "id": pa.array([11, 12], type=pa.int64()),
+            "total": pa.array([16.5, 18.0], type=pa.float64()),
+            "geo": pa.array(
+                [{"lon": -11.0, "lat": 11.0}, {"lon": -12.0, "lat": None}],
+                type=pa.struct([("lon", pa.float64()), ("lat", pa.float64())]),
+            ),
+        },
+        schema=table.schema().as_arrow(),
+    )
+    table.append(more)
+    with table.update_schema() as update:
+        update.delete_column("geo.lat")
+    table = cat.load_table("db2.pt")
+    names = [f.name for f in table.schema().fields]
+    check(names == ["note", "id", "total", "geo"], f"PyIceberg's order {names}")
+
+    def cell(v):
+        """A PyIceberg value as `iceberg-mojo cat --format csv` prints it."""
+        if v is None:
+            return ""
+        if isinstance(v, dict):
+            return json.dumps(v, separators=(",", ":"))
+        return str(v)
+
+    def mojo_cat(*extra):
+        result = subprocess.run(
+            [
+                iceberg_mojo_bin,
+                "cat",
+                "--sql",
+                f"sqlite:///{catalog2_db}",
+                "--table",
+                "db2.pt",
+                "--warehouse",
+                warehouse2,
+                "--format",
+                "csv",
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        reader = csv.reader(io.StringIO(result.stdout))
+        return next(reader), sorted(tuple(r) for r in reader)
+
+    def pyiceberg_rows(arrow):
+        return sorted(
+            tuple(cell(r[c]) for c in arrow.column_names) for r in arrow.to_pylist()
+        )
+
+    header, got = mojo_cat()
+    now = table.scan().to_arrow()
+    check(
+        header == now.column_names,
+        f"iceberg-mojo's columns are PyIceberg's, in its order: {header}",
+    )
+    want = pyiceberg_rows(now)
+    check(
+        got == want,
+        "iceberg-mojo reads PyIceberg's deleted-and-moved table as PyIceberg"
+        f" does (got {got[:2]}, want {want[:2]})",
+    )
+    header, got = mojo_cat("--snapshot", str(first))
+    old = table.scan(snapshot_id=first).to_arrow()
+    check(
+        header == old.column_names == ["id", "region", "amount"],
+        f"the first snapshot still has `region`, as written: {header}",
+    )
+    check(
+        got == pyiceberg_rows(old),
+        "and its rows, `region` included, read as PyIceberg reads them",
     )
     cat.close()
 
