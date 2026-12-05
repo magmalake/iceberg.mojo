@@ -261,3 +261,4 @@ from iceberg.update_spec import (
     spec_update_body,
 )
 from iceberg.values import Datum, compare
+from iceberg.variant import check_variant_rules, variant_at, variant_json

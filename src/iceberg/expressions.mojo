@@ -55,6 +55,7 @@ from .types import (
     P_FIXED,
     P_BINARY,
     P_UNKNOWN,
+    P_VARIANT,
     primitive_name,
     is_integer_like,
 )
@@ -371,6 +372,8 @@ def literal_for(
     ref n = store.nodes[type_idx]
     if n.kind != TK_PRIMITIVE:
         raise Error("iceberg: cannot compare against a nested column")
+    if n.prim == P_VARIANT:
+        raise Error("iceberg: cannot compare against a variant column")
     var doc = parse_json(raw_json)
     return datum_from_json_prim(
         n.prim, n.precision, n.scale, n.length, doc, doc.root
@@ -429,6 +432,12 @@ def _bind_node(
             "iceberg: cannot filter on '"
             + n.name
             + "', which is inside a list or a map"
+        )
+    if schema.store.is_variant(af.type):
+        raise Error(
+            "iceberg: cannot filter on the variant column '"
+            + n.name
+            + "'; predicates on a variant are not supported"
         )
     if tn.kind != TK_PRIMITIVE:
         # A container is not comparable, but it is still either there or not.

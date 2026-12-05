@@ -58,6 +58,7 @@ from ..update_schema import (
 from ..update_spec import UpdateSpec, prepare_spec_update, spec_update_body
 from ..util import uuid4
 from ..write import WriteOptions, write_data_files
+from ..variant import check_variant_rules
 from .aws import AwsSigner
 from .filesystem import Table
 
@@ -1165,6 +1166,7 @@ struct RestCatalog(Copyable, Movable):
         how every REST catalog is told; there is no field for it in the
         request body.
         """
+        check_variant_rules(schema, format_version, spec, [])
         properties["format-version"] = String(format_version)
         var body = String('{"name":') + json_quote(table)
         if location != "":

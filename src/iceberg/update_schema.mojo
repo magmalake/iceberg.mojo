@@ -71,6 +71,7 @@ from .types import (
     P_UNRECOGNIZED,
 )
 from .util import now_ms
+from .variant import check_variant_rules
 
 
 comptime _ADD = 0
@@ -284,6 +285,9 @@ def prepare_schema_update(
     var schema = applied[0].copy()
     var last_column_id = max(applied[1], metadata.last_column_id)
     _check_still_sourced(metadata, current, schema)
+    check_variant_rules(
+        schema, metadata.format_version, metadata.spec(), metadata.sort_orders
+    )
     if _same_schema(schema, current):
         return SchemaCommit(metadata.copy(), current^, False, False)
 

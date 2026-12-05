@@ -13,6 +13,7 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 ### Added
 
 - Branches and tags: `ManageSnapshots` creates, replaces, renames, fast-forwards and drops refs with retention, and appends, deletes and overwrites can target a branch, through all three catalogs (#118).
+- The v3 `variant` type: read (shredded files included), written unshredded, with counts and no bounds, refused on v2 and as a partition, sort or identifier source (#123).
 - Metadata tables `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests` and `files` as Arrow batches (`iceberg.inspect`), and `iceberg-mojo inspect <table> <name>` (#121).
 - `UpdateSchema.delete_column`, `move_first`, `move_before` and `move_after`, at any depth, with Java's refusals (#117).
 - Theta sketches: `compute_table_stats` writes and commits NDV statistics, `column_ndv` reads them, and `apache-datasketches-theta-v1` blobs are decoded (#120).

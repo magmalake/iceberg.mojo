@@ -181,6 +181,7 @@ self-checked — the expected values come from them, never from this code. See
 | **(w)** PyIceberg **appends to a table we deleted from**, and we read the result | PyIceberg | ✅ 2 tables, 14 + 3 = 17 rows, our deletes still applied |
 | **(x′)** Nested columns **we write** — rows, and per-leaf metrics | PyIceberg **and** DuckDB, against the JSON the writer was fed | ✅ **4 / 4 tables** (v2, v3, `identity(addr.city)`, `bucket[4](addr.zip)`), 12 rows each, cell-exact both ways; `value_counts` and `null_value_counts` for all **8 nested leaves** equal to the level records the rows imply |
 | **(x″)** Delete and overwrite on a nested table | itself, cell by cell, before and after | ✅ a v3 **deletion vector** and a **copy-on-write rewrite** over struct + list + map columns leave every surviving row byte-identical; `overwrite`, `identity(addr.city)` and `bucket[4](addr.zip)` all round-trip |
+| **(x‴)** `variant` columns **we write** (v3), and a variant table **DuckDB** wrote, read here | DuckDB 1.5.5 (`iceberg_scan` and `read_parquet`) and fastavro; PyIceberg 0.11.1 has no variant type and refuses the metadata | ✅ 3 tables of ours (top level, in a struct, as a list element; a deletion vector and a copy-on-write rewrite) read by DuckDB as the JSON they were written from, with counts and no bounds in the manifests; DuckDB's own table — **shredded** files and a deletion vector of its own — read here as DuckDB reads it (`tools/verify_variant.py`) |
 | **(y)** A nested scan over the **Arrow C Data Interface** | `pyarrow.Array._import_from_c` | ✅ **20 columns** across 4 tables imported into pyarrow and equal to PyIceberg's own read — structs, lists and maps with their children |
 | **(z)** Metadata tables — `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests`, `files` | PyIceberg `table.inspect` | ✅ **72 / 72** (12 tables × 6), column by column: name, Arrow type, nullability and every cell |
 | **(z′)** Branches and tags **we make and write to** — ref types, snapshots, retention, each ref's rows; and refs **PyIceberg** made, read by us | PyIceberg **and** DuckDB | ✅ **2 / 2 tables** (v2, v3) with 6 refs each after an expiry; 3 PyIceberg refs over the filesystem and 3 over the SQL catalog read back alike |
@@ -833,6 +834,60 @@ var files = metadata_table("files", t.metadata, t.io, t.metadata_location)
 print(batch_json(files))
 ```
 
+### Variant (v3)
+
+A `variant` column holds semi-structured values — JSON plus dates,
+timestamps, decimals and binary — in the Parquet Variant encoding.
+parquet.mojo does the encoding; this library maps the Iceberg type onto it:
+
+- **Where it may go.** Only in a format version 3 table: `create_table` and
+  `UpdateSchema` refuse it on v2 ("variant is not supported until format
+  version 3"). It may be a top-level column, a struct field, a list element,
+  a map key or a map value. It is never an identifier field, a partition
+  source (any transform, `void` included) or a sort source, and no type
+  promotes to or from it — Java's rules, since the spec calls `variant`
+  neither a primitive nor a nested type.
+- **Reading.** A variant column comes out as the Arrow struct parquet.mojo
+  reads it as: binary `metadata` and `value`, with the extension
+  `arrow.parquet.variant`. **Shredded files are read too** — parquet.mojo
+  puts `typed_value` back into `value` — so a column some files shred and
+  others do not reads as one. Projection, filters on other columns, every
+  kind of delete and schema evolution work as for any column; a variant
+  added later is null in older files. A predicate *on* a variant is
+  refused, and nothing prunes by one.
+- **Writing.** Appends, overwrites and copy-on-write deletes write it
+  **unshredded**. `NestedBuilder` takes one JSON value per row (a JSON
+  `null` is a null cell; a `null` inside an object or array is a variant
+  null), and a column built with parquet.mojo's `VariantColumnBuilder`
+  appends as it is. The manifest gets the column's size and its value and
+  null counts, and no bounds.
+- **Output.** `cell`, `to_json`, `to_csv` and `iceberg-mojo cat` print a
+  variant as its JSON value; `variant_at` / `variant_json` read one cell of
+  a batch back, and `iceberg-mojo inspect` spells the type
+  `extension<arrow.parquet.variant>`.
+
+```mojo
+from iceberg import variant_json
+from iceberg.batch import ColumnBuilder, NestedBuilder, batch_of_columns
+
+var schema = Schema.parse(
+    '{"type":"struct","schema-id":0,"fields":['
+    '{"id":1,"name":"id","required":true,"type":"long"},'
+    '{"id":2,"name":"event","required":false,"type":"variant"}]}'
+)
+var table = catalog.create_table("db", "events", schema, spec, props, 3)
+var ids = ColumnBuilder.of(schema, 1)
+var event = NestedBuilder.of(schema, 2)
+ids.add(Datum.long_(1))
+event.add('{"kind": "click", "at": [3, 4]}')
+var tx = table.new_append()
+tx.add(batch_of_columns([ids.build_tree(), event.build()]))
+_ = tx.commit()
+
+var batch = table.scan().to_table().take_batch()
+variant_json(batch, 1, 0)        # {"at":[3,4],"kind":"click"}
+```
+
 ### Everything under it
 
 - **Types and schemas** — every primitive including the v3 additions
@@ -1080,6 +1135,7 @@ one from the conda `postgresql` package; no Docker).
 | A *safe* filesystem commit over an object store | There is no atomic create-if-absent on S3, so two writers can both believe they won. The spec says the same; use a REST catalog. |
 | `remote-signing` delegation | `vended-credentials` is implemented; remote signing is not. |
 | Theta sketches: the bit-packed serial version 4, and statistics through the SQL catalog | Serial version 4 is what datasketches-cpp writes only when asked to compress; Java and Spark write version 3. `compute_table_stats` commits through a filesystem table or a REST catalog. |
+| Shredding a `variant` on write, and variant bounds | Variant columns are written unshredded and read shredded or not. Shredding needs a per-column choice of which fields to pull out, and the spec's per-path variant bounds only pay off once they are; nothing prunes on a variant until then. |
 
 ## Performance
 
