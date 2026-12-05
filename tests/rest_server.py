@@ -33,8 +33,10 @@ repeat, and so leaves the client with the case the spec calls
 
 The `metadata` in a LoadTableResult is the fixture's real current
 `*.metadata.json`, inlined, so the client parses genuine table metadata. Every
-request must carry `Authorization: Bearer <token>` or the server answers 401,
-which is how the test proves the header is actually sent; the presence of
+request must carry `Authorization: Bearer <token>` or a SigV4 signature that
+`sigv4_verify` accepts (the test credentials below, service `glue`, region
+`us-east-1`: what a client of Glue's Iceberg endpoint sends), or the server
+answers 401, which is how the test proves the header is actually sent; the presence of
 `X-Iceberg-Access-Delegation` is echoed back in the table `config` so the test
 can prove that one too.
 
@@ -50,8 +52,18 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
+import sigv4_verify
+
 FIXTURES = sys.argv[1] if len(sys.argv) > 1 else "tests/fixtures"
 TOKEN = os.environ.get("ICEBERG_TEST_REST_TOKEN", "test-token")
+# Well-known test credentials, never real ones: a SigV4-signed request must be
+# signed with this pair, for this service and region.
+SIGV4_CREDENTIALS = {
+    os.environ.get("ICEBERG_TEST_SIGV4_KEY", "AKIDICEBERGTEST"):
+        os.environ.get("ICEBERG_TEST_SIGV4_SECRET", "iceberg-test-secret"),
+}
+SIGV4_SERVICE = "glue"
+SIGV4_REGION = "us-east-1"
 PREFIX = "ws"
 NAMESPACE = "db"
 WRITE_NAMESPACE = "wr"
@@ -337,13 +349,31 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, {"error": {
             "message": message, "type": kind, "code": code}})
 
+    def parse_request(self):
+        # One handler serves every request on a keep-alive connection; the
+        # body read for the signature check must not outlive its request.
+        self._raw = None
+        return super().parse_request()
+
+    def _raw_body(self):
+        if self._raw is None:
+            n = int(self.headers.get("Content-Length", "0"))
+            self._raw = self.rfile.read(n) if n else b""
+        return self._raw
+
     def _authorized(self):
         auth = self.headers.get("Authorization", "")
+        if auth.startswith(sigv4_verify.ALGORITHM):
+            why = sigv4_verify.verify(
+                self, self._raw_body(), SIGV4_CREDENTIALS, SIGV4_SERVICE,
+                SIGV4_REGION)
+            if why is not None:
+                print("sigv4 rejected: " + why, file=sys.stderr, flush=True)
+            return why is None
         return auth == "Bearer " + TOKEN
 
     def _body(self):
-        n = int(self.headers.get("Content-Length", "0"))
-        return json.loads(self.rfile.read(n) or b"{}")
+        return json.loads(self._raw_body() or b"{}")
 
     def do_HEAD(self):
         self.do_GET()
