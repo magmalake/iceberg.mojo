@@ -1177,6 +1177,42 @@ def read_manifest_bytes_cached(
     )
 
 
+def read_manifest_metric_keys(
+    var data: List[UInt8], mf: ManifestFile
+) raises -> List[List[List[Int]]]:
+    """For every entry of a manifest, in file order, the field ids of its six
+    metric maps — `column_sizes`, `value_counts`, `null_value_counts`,
+    `nan_value_counts`, `lower_bounds`, `upper_bounds` — in the order the
+    file lists them.
+
+    `DataFile` keeps its metrics by field id, which is all a scan needs; this
+    is for a caller that shows each map as it was written (`iceberg.inspect`,
+    whose `files` table must list the entries in the manifest's own order,
+    and writers such as iceberg-rust order every map differently)."""
+    var cache = ManifestCache.disabled()
+    var c = RecordCursor.of_bytes_cached(data^, cache.plans)
+    var sh = _manifest_shape(c, mf)
+    ref s = sh.slots
+    var maps = [
+        s.column_sizes.copy(),
+        s.value_counts.copy(),
+        s.null_value_counts.copy(),
+        s.nan_value_counts.copy(),
+        s.lower_bounds.copy(),
+        s.upper_bounds.copy(),
+    ]
+    var out = List[List[List[Int]]]()
+    while c.next():
+        var per = List[List[Int]]()
+        for ref m in maps:
+            var ids = List[Int]()
+            for k in range(m.n(c)):
+                ids.append(Int(c.get_long(m.key, k)))
+            per.append(ids^)
+        out.append(per^)
+    return out^
+
+
 def _data_file_from(
     c: RecordCursor, s: _EntrySlots, spec: PartitionSpec, part_type: Schema
 ) raises -> DataFile:

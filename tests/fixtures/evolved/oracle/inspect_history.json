@@ -1,0 +1,46 @@
+{
+ "table": "evolved",
+ "name": "history",
+ "columns": [
+  {
+   "name": "made_current_at",
+   "type": "timestamp[ms]",
+   "nullable": false,
+   "cells": [
+    "1788037867387",
+    "1788037867401",
+    "1788037867406"
+   ]
+  },
+  {
+   "name": "snapshot_id",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "1743200268221099503",
+    "6809553465920337507",
+    "1959063423059298568"
+   ]
+  },
+  {
+   "name": "parent_id",
+   "type": "int64",
+   "nullable": true,
+   "cells": [
+    "null",
+    "1743200268221099503",
+    "6809553465920337507"
+   ]
+  },
+  {
+   "name": "is_current_ancestor",
+   "type": "bool",
+   "nullable": false,
+   "cells": [
+    "true",
+    "true",
+    "true"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,54 @@
+{
+ "table": "trunc_part",
+ "name": "refs",
+ "columns": [
+  {
+   "name": "name",
+   "type": "string",
+   "nullable": false,
+   "cells": [
+    "\"main\""
+   ]
+  },
+  {
+   "name": "type",
+   "type": "dictionary<values=string, indices=int32, ordered=0>",
+   "nullable": false,
+   "cells": [
+    "\"BRANCH\""
+   ]
+  },
+  {
+   "name": "snapshot_id",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "4437512400196923242"
+   ]
+  },
+  {
+   "name": "max_reference_age_in_ms",
+   "type": "int64",
+   "nullable": true,
+   "cells": [
+    "null"
+   ]
+  },
+  {
+   "name": "min_snapshots_to_keep",
+   "type": "int32",
+   "nullable": true,
+   "cells": [
+    "null"
+   ]
+  },
+  {
+   "name": "max_snapshot_age_in_ms",
+   "type": "int64",
+   "nullable": true,
+   "cells": [
+    "null"
+   ]
+  }
+ ]
+}

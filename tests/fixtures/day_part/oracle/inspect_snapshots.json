@@ -1,0 +1,66 @@
+{
+ "table": "day_part",
+ "name": "snapshots",
+ "columns": [
+  {
+   "name": "committed_at",
+   "type": "timestamp[ms]",
+   "nullable": false,
+   "cells": [
+    "1788037649134",
+    "1788037649184",
+    "1788037649160"
+   ]
+  },
+  {
+   "name": "snapshot_id",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "5504933692900022156",
+    "3467175167895616285",
+    "8450308910521690430"
+   ]
+  },
+  {
+   "name": "parent_id",
+   "type": "int64",
+   "nullable": true,
+   "cells": [
+    "null",
+    "8450308910521690430",
+    "5504933692900022156"
+   ]
+  },
+  {
+   "name": "operation",
+   "type": "string",
+   "nullable": true,
+   "cells": [
+    "\"append\"",
+    "\"append\"",
+    "\"append\""
+   ]
+  },
+  {
+   "name": "manifest_list",
+   "type": "string",
+   "nullable": false,
+   "cells": [
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/day_part/metadata/snap-5504933692900022156-0-01a04f59-52e6-7b61-9adb-447208c73d17.avro\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/day_part/metadata/snap-3467175167895616285-0-01a04f59-5316-7522-910b-08b60fa316c4.avro\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/day_part/metadata/snap-8450308910521690430-0-01a04f59-52fe-7801-a31f-a38f1580c6c2.avro\""
+   ]
+  },
+  {
+   "name": "summary",
+   "type": "map<string, string>",
+   "nullable": true,
+   "cells": [
+    "[[\"total-data-files\",\"3\"],[\"total-equality-deletes\",\"0\"],[\"total-records\",\"3\"],[\"added-files-size\",\"6679\"],[\"total-delete-files\",\"0\"],[\"added-data-files\",\"3\"],[\"added-records\",\"3\"],[\"total-files-size\",\"6679\"],[\"changed-partition-count\",\"3\"],[\"total-position-deletes\",\"0\"]]",
+    "[[\"total-position-deletes\",\"0\"],[\"added-files-size\",\"4441\"],[\"total-files-size\",\"15626\"],[\"added-data-files\",\"2\"],[\"total-records\",\"7\"],[\"total-equality-deletes\",\"0\"],[\"added-records\",\"2\"],[\"changed-partition-count\",\"2\"],[\"total-data-files\",\"7\"],[\"total-delete-files\",\"0\"]]",
+    "[[\"added-data-files\",\"2\"],[\"total-records\",\"5\"],[\"changed-partition-count\",\"2\"],[\"total-equality-deletes\",\"0\"],[\"total-data-files\",\"5\"],[\"total-delete-files\",\"0\"],[\"added-files-size\",\"4506\"],[\"total-files-size\",\"11185\"],[\"added-records\",\"2\"],[\"total-position-deletes\",\"0\"]]"
+   ]
+  }
+ ]
+}

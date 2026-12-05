@@ -1,0 +1,126 @@
+{
+ "table": "day_part",
+ "name": "manifests",
+ "columns": [
+  {
+   "name": "content",
+   "type": "int8",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "path",
+   "type": "string",
+   "nullable": false,
+   "cells": [
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/day_part/metadata/01a04f59-52e6-7b61-9adb-447208c73d17-m0.avro\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/day_part/metadata/01a04f59-52fe-7801-a31f-a38f1580c6c2-m0.avro\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/day_part/metadata/01a04f59-5316-7522-910b-08b60fa316c4-m0.avro\""
+   ]
+  },
+  {
+   "name": "length",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "4801",
+    "4458",
+    "4436"
+   ]
+  },
+  {
+   "name": "partition_spec_id",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "added_snapshot_id",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "5504933692900022156",
+    "8450308910521690430",
+    "3467175167895616285"
+   ]
+  },
+  {
+   "name": "added_data_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "3",
+    "2",
+    "2"
+   ]
+  },
+  {
+   "name": "existing_data_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "deleted_data_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "added_delete_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "existing_delete_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "deleted_delete_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "partition_summaries",
+   "type": "list<item: struct<contains_null: bool not null, contains_nan: bool, lower_bound: string, upper_bound: string>>",
+   "nullable": false,
+   "cells": [
+    "[{\"contains_null\":false,\"contains_nan\":false,\"lower_bound\":\"2023-11-14\",\"upper_bound\":\"2023-11-16\"}]",
+    "[{\"contains_null\":false,\"contains_nan\":false,\"lower_bound\":\"2023-11-17\",\"upper_bound\":\"2023-12-01\"}]",
+    "[{\"contains_null\":false,\"contains_nan\":false,\"lower_bound\":\"2023-11-14\",\"upper_bound\":\"2024-01-01\"}]"
+   ]
+  }
+ ]
+}

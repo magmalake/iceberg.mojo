@@ -77,6 +77,7 @@ from iceberg.expressions import (
     project_strict,
     rewrite_not,
 )
+from iceberg.inspect import METADATA_TABLES, batch_json, metadata_table
 from iceberg.io import FileIO, IOCounts, strip_scheme
 from objectstore.fileio import InputFile
 from objectstore.local import LocalInputFile

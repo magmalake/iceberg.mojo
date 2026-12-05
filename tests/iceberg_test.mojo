@@ -104,6 +104,12 @@ from iceberg.batch import (
     batch_of_columns,
 )
 from iceberg.util import now_ms, random_long, uuid4, zero_pad
+from iceberg.inspect import (
+    METADATA_TABLES,
+    arrow_cell_json,
+    arrow_type_name,
+    metadata_table,
+)
 from threads import parallel_for
 from iceberg.update_schema import (
     UpdateSchema,
@@ -9129,6 +9135,100 @@ def test_column_builder_appends_without_datums() raises:
     var wrong = ColumnBuilder.of(schema, 2)
     with assert_raises(contains="not an integer"):
         wrong.add_int(1)
+
+
+# ══ metadata tables vs PyIceberg's `table.inspect` ══════════════════════════
+def test_metadata_tables_match_pyiceberg() raises:
+    """Every metadata table of every fixture equals PyIceberg 0.11.1's
+    `table.inspect.<name>()` column by column: name, Arrow type, nullability
+    and every cell. The oracle files come from tools/oracle_inspect.py, which
+    opened each table at its original warehouse location, so the current
+    metadata file is named by that location here too."""
+    var idx = fixture_index()
+    var names = _split_commas(METADATA_TABLES)
+    var cells = 0
+    for t in range(idx.size(idx.root)):
+        var table = idx.key_at(idx.root, t)
+        var m = load_fixture_metadata(table)
+        var location = (
+            WAREHOUSE_PREFIX
+            + "/"
+            + table
+            + "/metadata/"
+            + idx.req_string(idx.at(idx.root, t), "current_metadata")
+        )
+        for ref name in names:
+            var what = table + "." + name
+            var batch = metadata_table(name, m, fixture_io(), location)
+            var oracle = parse_json(
+                read_file(
+                    FIXTURES + "/" + table + "/oracle/inspect_" + name + ".json"
+                )
+            )
+            var cols = oracle.get(oracle.root, "columns")
+            assert_equal(len(batch.roots), oracle.size(cols), what)
+            for k in range(oracle.size(cols)):
+                var col = oracle.at(cols, k)
+                var n = batch.roots[k]
+                ref a = batch.arena.nodes[n]
+                var column = what + "." + a.name
+                assert_equal(a.name, oracle.req_string(col, "name"), what)
+                assert_equal(
+                    arrow_type_name(batch.arena, n),
+                    oracle.req_string(col, "type"),
+                    column,
+                )
+                assert_equal(
+                    a.nullable, oracle.opt_bool(col, "nullable", True), column
+                )
+                var expected = oracle.get(col, "cells")
+                assert_equal(batch.num_rows, oracle.size(expected), column)
+                for r in range(batch.num_rows):
+                    assert_equal(
+                        arrow_cell_json(batch.arena, n, r),
+                        oracle.as_string(oracle.at(expected, r)),
+                        column + "[" + String(r) + "]",
+                    )
+                    cells += 1
+    # 12 tables x 6 metadata tables; the count only guards against a
+    # comparison that silently compared nothing.
+    assert_true(cells > 1000)
+
+
+def test_metadata_tables_shapes() raises:
+    """What the oracle cannot show on these fixtures: a `main` ref made up
+    for a table whose metadata has none, an unknown table name, and the
+    `partition` struct as the union of two specs."""
+    var m = load_fixture_metadata("unpartitioned")
+    m.refs = []
+    var refs = metadata_table("refs", m, fixture_io(), "")
+    assert_equal(refs.num_rows, 1)
+    assert_equal(arrow_cell_json(refs.arena, refs.roots[0], 0), '"main"')
+    assert_equal(arrow_cell_json(refs.arena, refs.roots[1], 0), '"BRANCH"')
+    with assert_raises(contains="no metadata table"):
+        _ = metadata_table("entries", m, fixture_io(), "")
+
+    # bucket_part gains a second spec, identity(region) at field id 1001;
+    # its files were all written under spec 0, so `region` is null in each.
+    var b = load_fixture_metadata("bucket_part")
+    var spec = b.spec()
+    spec.spec_id = 1
+    spec.fields.append(
+        PartitionField.single(
+            2, 1001, String("region"), parse_transform("identity")
+        )
+    )
+    b.partition_specs.append(spec^)
+    var files = metadata_table("files", b, fixture_io(), "")
+    var p = files.roots[4]
+    assert_equal(
+        arrow_type_name(files.arena, p),
+        "struct<id_bucket: int32, region: large_string>",
+    )
+    for r in range(files.num_rows):
+        assert_true(
+            arrow_cell_json(files.arena, p, r).endswith(',"region":null}')
+        )
 
 
 def main() raises:

@@ -1,0 +1,66 @@
+{
+ "table": "unpartitioned",
+ "name": "snapshots",
+ "columns": [
+  {
+   "name": "committed_at",
+   "type": "timestamp[ms]",
+   "nullable": false,
+   "cells": [
+    "1788037648947",
+    "1788037648909",
+    "1788037648927"
+   ]
+  },
+  {
+   "name": "snapshot_id",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "5657005327490298786",
+    "7700751301259195809",
+    "7756567004595518868"
+   ]
+  },
+  {
+   "name": "parent_id",
+   "type": "int64",
+   "nullable": true,
+   "cells": [
+    "7756567004595518868",
+    "null",
+    "7700751301259195809"
+   ]
+  },
+  {
+   "name": "operation",
+   "type": "string",
+   "nullable": true,
+   "cells": [
+    "\"append\"",
+    "\"append\"",
+    "\"append\""
+   ]
+  },
+  {
+   "name": "manifest_list",
+   "type": "string",
+   "nullable": false,
+   "cells": [
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/unpartitioned/metadata/snap-5657005327490298786-0-01a04f59-522a-74c1-a5a6-7cab229d6665.avro\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/unpartitioned/metadata/snap-7700751301259195809-0-01a04f59-51ff-7631-89c2-fbf724d2c6a8.avro\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/unpartitioned/metadata/snap-7756567004595518868-0-01a04f59-5216-7961-a870-a510e38bf0ff.avro\""
+   ]
+  },
+  {
+   "name": "summary",
+   "type": "map<string, string>",
+   "nullable": true,
+   "cells": [
+    "[[\"added-records\",\"2\"],[\"total-files-size\",\"6889\"],[\"total-data-files\",\"3\"],[\"total-position-deletes\",\"0\"],[\"added-data-files\",\"1\"],[\"added-files-size\",\"2284\"],[\"total-equality-deletes\",\"0\"],[\"total-delete-files\",\"0\"],[\"total-records\",\"7\"]]",
+    "[[\"total-files-size\",\"2312\"],[\"total-equality-deletes\",\"0\"],[\"added-files-size\",\"2312\"],[\"total-delete-files\",\"0\"],[\"total-data-files\",\"1\"],[\"added-records\",\"3\"],[\"added-data-files\",\"1\"],[\"total-records\",\"3\"],[\"total-position-deletes\",\"0\"]]",
+    "[[\"total-delete-files\",\"0\"],[\"added-records\",\"2\"],[\"total-data-files\",\"2\"],[\"total-files-size\",\"4605\"],[\"added-data-files\",\"1\"],[\"added-files-size\",\"2293\"],[\"total-records\",\"5\"],[\"total-equality-deletes\",\"0\"],[\"total-position-deletes\",\"0\"]]"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,66 @@
+{
+ "table": "dv_v3",
+ "name": "snapshots",
+ "columns": [
+  {
+   "name": "committed_at",
+   "type": "timestamp[ms]",
+   "nullable": false,
+   "cells": [
+    "1788059309704",
+    "1788059309708",
+    "1788059309721"
+   ]
+  },
+  {
+   "name": "snapshot_id",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "4019337764325733254",
+    "8511619036387468638",
+    "3624823154"
+   ]
+  },
+  {
+   "name": "parent_id",
+   "type": "int64",
+   "nullable": true,
+   "cells": [
+    "null",
+    "4019337764325733254",
+    "8511619036387468638"
+   ]
+  },
+  {
+   "name": "operation",
+   "type": "string",
+   "nullable": true,
+   "cells": [
+    "\"append\"",
+    "\"append\"",
+    "\"delete\""
+   ]
+  },
+  {
+   "name": "manifest_list",
+   "type": "string",
+   "nullable": false,
+   "cells": [
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/dv_v3/metadata/snap-4019337764325733254-0-17165d53-27cd-4727-82a3-009894efd38f.avro\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/dv_v3/metadata/snap-8511619036387468638-0-9d800e8a-6d90-4f35-82f0-8f39db64dd81.avro\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/dv_v3/metadata/snap-3624823154-0-b376cc76-a1bd-4a08-9138-84500a8aac9b.avro\""
+   ]
+  },
+  {
+   "name": "summary",
+   "type": "map<string, string>",
+   "nullable": true,
+   "cells": [
+    "[[\"added-files-size\",\"1978\"],[\"added-data-files\",\"1\"],[\"added-records\",\"3\"],[\"total-data-files\",\"1\"],[\"total-delete-files\",\"0\"],[\"total-records\",\"3\"],[\"total-files-size\",\"1978\"],[\"total-position-deletes\",\"0\"],[\"total-equality-deletes\",\"0\"]]",
+    "[[\"added-files-size\",\"1985\"],[\"added-data-files\",\"1\"],[\"added-records\",\"3\"],[\"total-data-files\",\"2\"],[\"total-delete-files\",\"0\"],[\"total-records\",\"6\"],[\"total-files-size\",\"3963\"],[\"total-position-deletes\",\"0\"],[\"total-equality-deletes\",\"0\"]]",
+    "[[\"added-delete-files\",\"2\"],[\"added-dvs\",\"2\"],[\"added-position-deletes\",\"2\"],[\"total-delete-files\",\"2\"],[\"total-position-deletes\",\"2\"]]"
+   ]
+  }
+ ]
+}

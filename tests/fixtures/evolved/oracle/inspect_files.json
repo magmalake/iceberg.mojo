@@ -1,0 +1,176 @@
+{
+ "table": "evolved",
+ "name": "files",
+ "columns": [
+  {
+   "name": "content",
+   "type": "int8",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "file_path",
+   "type": "string",
+   "nullable": false,
+   "cells": [
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/evolved/data/00000-0-374075d4-17ba-42f4-96e0-93c26cc7ccc1.parquet\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/evolved/data/00000-0-4509ca4a-f95a-46a8-8bc8-52e301f7045c.parquet\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/evolved/data/00000-0-5bd3727b-5d89-4b4a-aa66-99e1852ea8ce.parquet\""
+   ]
+  },
+  {
+   "name": "file_format",
+   "type": "dictionary<values=string, indices=int32, ordered=0>",
+   "nullable": false,
+   "cells": [
+    "\"PARQUET\"",
+    "\"PARQUET\"",
+    "\"PARQUET\""
+   ]
+  },
+  {
+   "name": "spec_id",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "partition",
+   "type": "struct<>",
+   "nullable": false,
+   "cells": [
+    "{}",
+    "{}",
+    "{}"
+   ]
+  },
+  {
+   "name": "record_count",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "1",
+    "2",
+    "3"
+   ]
+  },
+  {
+   "name": "file_size_in_bytes",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "2011",
+    "2047",
+    "1714"
+   ]
+  },
+  {
+   "name": "column_sizes",
+   "type": "map<int32, int64>",
+   "nullable": true,
+   "cells": [
+    "[[1,106],[2,84],[3,112],[4,112],[5,78]]",
+    "[[1,114],[2,100],[3,120],[4,112],[5,78]]",
+    "[[1,119],[2,105],[3,101],[4,120]]"
+   ]
+  },
+  {
+   "name": "value_counts",
+   "type": "map<int32, int64>",
+   "nullable": true,
+   "cells": [
+    "[[1,1],[2,1],[3,1],[4,1],[5,1]]",
+    "[[1,2],[2,2],[3,2],[4,2],[5,2]]",
+    "[[1,3],[2,3],[3,3],[4,3]]"
+   ]
+  },
+  {
+   "name": "null_value_counts",
+   "type": "map<int32, int64>",
+   "nullable": true,
+   "cells": [
+    "[[1,0],[2,0],[3,0],[4,0],[5,0]]",
+    "[[1,0],[2,0],[3,0],[4,1],[5,1]]",
+    "[[1,0],[2,0],[3,0],[4,1]]"
+   ]
+  },
+  {
+   "name": "nan_value_counts",
+   "type": "map<int32, int64>",
+   "nullable": true,
+   "cells": [
+    "[]",
+    "[]",
+    "[]"
+   ]
+  },
+  {
+   "name": "lower_bounds",
+   "type": "map<int32, binary>",
+   "nullable": true,
+   "cells": [
+    "[[1,\"0600000000000000\"],[2,\"7a657461\"],[3,\"3c00000000000000\"],[4,\"0000000000001a40\"],[5,\"7836\"]]",
+    "[[1,\"0400000000000000\"],[2,\"64656c7461\"],[3,\"2800000000000000\"],[4,\"0000000000001240\"],[5,\"7834\"]]",
+    "[[1,\"0100000000000000\"],[2,\"616c706861\"],[3,\"0a000000\"],[4,\"000000000000f83f\"]]"
+   ]
+  },
+  {
+   "name": "upper_bounds",
+   "type": "map<int32, binary>",
+   "nullable": true,
+   "cells": [
+    "[[1,\"0600000000000000\"],[2,\"7a657461\"],[3,\"3c00000000000000\"],[4,\"0000000000001a40\"],[5,\"7836\"]]",
+    "[[1,\"0500000000000000\"],[2,\"657073696c6f6e\"],[3,\"00f2052a01000000\"],[4,\"0000000000001240\"],[5,\"7834\"]]",
+    "[[1,\"0300000000000000\"],[2,\"67616d6d61\"],[3,\"1e000000\"],[4,\"0000000000000c40\"]]"
+   ]
+  },
+  {
+   "name": "key_metadata",
+   "type": "binary",
+   "nullable": true,
+   "cells": [
+    "null",
+    "null",
+    "null"
+   ]
+  },
+  {
+   "name": "split_offsets",
+   "type": "list<item: int64>",
+   "nullable": true,
+   "cells": [
+    "[4]",
+    "[4]",
+    "[4]"
+   ]
+  },
+  {
+   "name": "equality_ids",
+   "type": "list<item: int32>",
+   "nullable": true,
+   "cells": [
+    "null",
+    "null",
+    "null"
+   ]
+  },
+  {
+   "name": "sort_order_id",
+   "type": "int32",
+   "nullable": true,
+   "cells": [
+    "null",
+    "null",
+    "null"
+   ]
+  }
+ ]
+}
