@@ -45,6 +45,7 @@ from ..update_schema import (
 )
 from ..util import uuid4
 from ..write import WriteOptions, write_data_files
+from .aws import AwsSigner
 from .filesystem import Table
 
 
@@ -128,6 +129,9 @@ struct RestCatalogConfig(Copyable, Movable):
     var warehouse: String
     var vend_credentials: Bool
     var extra_headers: List[Header]
+    var sigv4: Bool
+    """Sign every request with SigV4 (`rest.sigv4-enabled`)."""
+    var signer: AwsSigner
 
     def __init__(out self, var uri: String):
         var u = uri^
@@ -140,6 +144,8 @@ struct RestCatalogConfig(Copyable, Movable):
         self.warehouse = ""
         self.vend_credentials = False
         self.extra_headers = []
+        self.sigv4 = False
+        self.signer = AwsSigner()
 
     def with_token(mut self, var token: String):
         self.token = token^
@@ -147,6 +153,29 @@ struct RestCatalogConfig(Copyable, Movable):
 
     def with_warehouse(mut self, var warehouse: String):
         self.warehouse = warehouse^
+
+    def with_sigv4(mut self, var signer: AwsSigner):
+        """Sign every request with SigV4 using `signer`."""
+        self.signer = signer^
+        self.sigv4 = True
+
+    def apply_properties(mut self, props: Dict[String, String]) raises:
+        """PyIceberg's REST catalog properties: `token`, `warehouse`, and
+        `rest.sigv4-enabled` with `rest.signing-name` (default `execute-api`;
+        `glue` for Glue's Iceberg endpoint), `rest.signing-region` and the
+        `client.*` credentials (see `iceberg.catalog.aws`)."""
+        if "token" in props:
+            self.with_token(props["token"])
+        if "warehouse" in props:
+            self.with_warehouse(props["warehouse"])
+        var enabled = props.get("rest.sigv4-enabled", "false").lower()
+        if enabled == "true" or enabled == "1":
+            var service = props.get("rest.signing-name", "execute-api")
+            self.with_sigv4(
+                AwsSigner.from_properties(
+                    props, "rest", service^, "rest.signing-region"
+                )
+            )
 
     def _base(self) -> String:
         if self.prefix == "":
@@ -193,6 +222,14 @@ struct RestCatalogConfig(Copyable, Movable):
         for k in range(len(self.extra_headers)):
             out.append(self.extra_headers[k].copy())
         return out^
+
+    def request_headers(
+        self, method: String, url: String, body: Span[UInt8, _]
+    ) raises -> List[Header]:
+        """`headers()`, signed with SigV4 when it is enabled."""
+        if not self.sigv4:
+            return self.headers()
+        return self.signer.sign(method, url, self.headers(), body)
 
     def apply_config(mut self, body: String) raises:
         """Absorb a `GET /v1/config` response: `overrides`, `defaults`, `prefix`.
@@ -359,14 +396,23 @@ struct RestCatalog(Copyable, Movable):
         self.io = io^
 
     def _get(self, url: String, what: String) raises -> String:
-        var resp = self.client.get(url, self.config.headers())
+        var resp = self.client.get(
+            url,
+            self.config.request_headers(
+                "GET", url, Span[UInt8, ImmUntrackedOrigin]()
+            ),
+        )
         if not resp.ok():
             var err = rest_error(what, resp)
             raise err^
         return resp.text()
 
     def _post(self, url: String, body: String, what: String) raises -> String:
-        var resp = self.client.post(url, body.as_bytes(), self.config.headers())
+        var resp = self.client.post(
+            url,
+            body.as_bytes(),
+            self.config.request_headers("POST", url, body.as_bytes()),
+        )
         if not resp.ok():
             var err = rest_error(what, resp)
             raise err^
@@ -400,8 +446,12 @@ struct RestCatalog(Copyable, Movable):
         )
 
     def table_exists(self, namespace: String, table: String) raises -> Bool:
+        var url = self.config.load_table_url(namespace, table)
         var resp = self.client.head(
-            self.config.load_table_url(namespace, table), self.config.headers()
+            url,
+            self.config.request_headers(
+                "HEAD", url, Span[UInt8, ImmUntrackedOrigin]()
+            ),
         )
         if resp.status == 404:
             return False
@@ -448,13 +498,14 @@ struct RestCatalog(Copyable, Movable):
         that saw the request but could not answer can recognise the repeat
         rather than applying it twice.
         """
+        var url = self.config.commit_table_url(namespace, table)
         var headers = self.config.headers()
         headers.append(Header("Idempotency-Key", idempotency_key))
-        return self.client.post(
-            self.config.commit_table_url(namespace, table),
-            body.as_bytes(),
-            headers,
-        )
+        if self.config.sigv4:
+            headers = self.config.signer.sign(
+                "POST", url, headers, body.as_bytes()
+            )
+        return self.client.post(url, body.as_bytes(), headers)
 
     def commit_append(
         self,

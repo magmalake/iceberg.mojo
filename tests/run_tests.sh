@@ -3,7 +3,7 @@
 # Builds the test binary, brings up the servers the tests need, runs them, and
 # tears everything down.
 #
-# Three servers:
+# Four servers:
 #   * tests/rest_server.py — a mock Iceberg REST catalog serving `/v1/config`
 #     and `loadTable` out of the checked-in fixtures, and `createTable` /
 #     `commitTable` into a scratch warehouse under $WORK. Always available;
@@ -14,6 +14,8 @@
 #     run a second time against Postgres as well as sqlite. If the cluster
 #     cannot start, those tests print a skip line and everything else still
 #     runs — a missing server must never take the whole suite with it.
+#   * tests/glue_server.py — a mock AWS Glue Data Catalog (JSON 1.1 API) that
+#     verifies every SigV4 signature and enforces `VersionId` on commits.
 #   * an S3 server for the end-to-end read over `s3://`. MinIO is strongly
 #     preferred because it actually *verifies* SigV4 signatures. Found in this
 #     order: $MINIO_BINARY, build/minio, `minio` on PATH, then `moto_server`.
@@ -43,6 +45,7 @@ mkdir -p build
 echo "== building tests"
 mojo build tests/iceberg_test.mojo $ICEBERG_INCLUDES -o build/iceberg-test || exit 1
 mojo build tests/theta_test.mojo $ICEBERG_INCLUDES -o build/theta-test || exit 1
+mojo build tests/glue_test.mojo $ICEBERG_INCLUDES -o build/glue-test || exit 1
 
 # ── PostgreSQL ─────────────────────────────────────────────────────────────
 # The SQL catalog's second backend. One cluster for the whole run; each test
@@ -142,9 +145,31 @@ else
     cat "$WORK/rest.log" 2>/dev/null | head -20
 fi
 
+# ── Glue Data Catalog mock ─────────────────────────────────────────────────
+# Glue's JSON 1.1 API with every SigV4 signature verified and `VersionId`
+# enforced; see tests/glue_server.py. The tables it is told about live under
+# $WORK too.
+export ICEBERG_TEST_GLUE_WAREHOUSE="$WORK/glue-warehouse"
+mkdir -p "$ICEBERG_TEST_GLUE_WAREHOUSE"
+python tests/glue_server.py > "$WORK/glue.url" 2>"$WORK/glue.log" &
+PIDS+=($!)
+for _ in $(seq 1 100); do
+    [ -s "$WORK/glue.url" ] && break
+    sleep 0.1
+done
+if [ -s "$WORK/glue.url" ]; then
+    export ICEBERG_TEST_GLUE="$(cat "$WORK/glue.url")"
+    echo "== glue catalog mock at $ICEBERG_TEST_GLUE"
+else
+    echo "== glue catalog mock failed to start; those tests will skip"
+    cat "$WORK/glue.log" 2>/dev/null | head -20
+fi
+
 echo "== running tests"
 ./build/iceberg-test
 status=$?
 echo "== running theta sketch and table statistics tests"
 ./build/theta-test || status=1
+echo "== running SigV4 and Glue catalog tests"
+./build/glue-test || status=1
 exit $status
