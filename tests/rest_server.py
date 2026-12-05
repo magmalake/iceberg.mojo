@@ -17,6 +17,12 @@ scratch warehouse ($ICEBERG_TEST_REST_WAREHOUSE, or a temp dir) that accepts
 applied to the stored metadata, and a new `<V>-<uuid>.metadata.json` is
 written, so a commit against this server is a real optimistic commit.
 
+DuckDB's writer creates tables the other way (`tools/verify_variant.py` uses
+it): `GET /namespaces/wr` answers 200, a `stage-create` returns metadata
+without storing it, and the first commit to an unknown table that asserts
+`assert-create` builds the table from its updates (`assign-uuid`,
+`add-sort-order` and `set-default-sort-order` among them).
+
 `Idempotency-Key` is honoured the way the REST spec has asked since 1.11.0:
 the first answer to a key is stored and *replayed* to any repeat of it, so a
 retry of a commit the server already applied gets the original success rather
@@ -283,6 +289,15 @@ def _apply_updates(doc, updates):
         elif action == "remove-properties":
             for k in u["removals"]:
                 doc.get("properties", {}).pop(k, None)
+        elif action == "assign-uuid":
+            doc["table-uuid"] = u["uuid"]
+        elif action == "add-sort-order":
+            doc["sort-orders"] = doc.get("sort-orders", []) + [u["sort-order"]]
+        elif action == "set-default-sort-order":
+            sid = u["sort-order-id"]
+            if sid == -1:
+                sid = doc["sort-orders"][-1]["order-id"]
+            doc["default-sort-order-id"] = sid
         elif action == "set-location":
             doc["location"] = u["location"]
         elif action == "upgrade-format-version":
@@ -415,6 +430,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(
                 409, "AlreadyExistsException", "table exists: " + name)
         doc = _new_metadata(req, name)
+        if req.get("stage-create"):
+            # A staged create persists nothing: the table comes into being
+            # with the commit that asserts `assert-create` (DuckDB's path).
+            return self._send(200, {"metadata": doc, "config": {}})
         loc = _write_metadata(name, doc, 0)
         return self._send(200, {"metadata-location": loc, "metadata": doc,
                                 "config": {}})
@@ -422,8 +441,12 @@ class Handler(BaseHTTPRequestHandler):
     def _commit_table(self, name, req, key=""):
         entry = WRITTEN.get(name)
         if entry is None:
-            return self._error(
-                404, "NoSuchTableException", "no table " + name)
+            creates = any(r.get("type") == "assert-create"
+                          for r in req.get("requirements") or [])
+            if not creates:
+                return self._error(
+                    404, "NoSuchTableException", "no table " + name)
+            return self._create_from_updates(name, req)
         loc, doc, version = entry
         # `always_5xx` is a server without idempotency-key support: it applies
         # the first commit, then answers 500 to that one and to every repeat,
@@ -467,6 +490,38 @@ class Handler(BaseHTTPRequestHandler):
                 500, "ServerErrorException", "applied, then died (rigged)")
         return self._send(200, ok)
 
+    def _create_from_updates(self, name, req):
+        """The commit that ends a staged create: the table is exactly what
+        its updates say, starting from nothing."""
+        doc = {
+            "format-version": 1,
+            "table-uuid": str(uuid.uuid4()),
+            "location": os.path.join(WAREHOUSE, WRITE_NAMESPACE, name),
+            "last-sequence-number": 0,
+            "last-updated-ms": int(time.time() * 1000),
+            "last-column-id": 0,
+            "schemas": [],
+            "current-schema-id": -1,
+            "partition-specs": [],
+            "default-spec-id": -1,
+            "last-partition-id": 999,
+            "sort-orders": [],
+            "default-sort-order-id": 0,
+            "properties": {},
+            "current-snapshot-id": -1,
+            "refs": {},
+            "snapshots": [],
+            "snapshot-log": [],
+            "metadata-log": [],
+        }
+        why = _apply_updates(doc, req.get("updates"))
+        if why is not None:
+            return self._error(400, "BadRequestException", why)
+        if doc["format-version"] >= 3:
+            doc.setdefault("next-row-id", 0)
+        loc = _write_metadata(name, doc, 0)
+        return self._send(200, {"metadata-location": loc, "metadata": doc})
+
     def do_GET(self):
         path = unquote(urlparse(self.path).path)
         if path == "/v1/config":
@@ -496,6 +551,12 @@ class Handler(BaseHTTPRequestHandler):
                 200, {"namespaces": [[NAMESPACE], [WRITE_NAMESPACE]]})
 
         parts = [p for p in rest.split("/") if p]
+        if len(parts) == 2 and parts[0] == "namespaces":
+            if parts[1] not in (NAMESPACE, WRITE_NAMESPACE):
+                return self._error(
+                    404, "NoSuchNamespaceException", "no namespace " + parts[1])
+            return self._send(200, {"namespace": [parts[1]], "properties": {}})
+
         if len(parts) == 3 and parts[0] == "namespaces" and parts[2] == "tables":
             if parts[1] != NAMESPACE:
                 return self._error(
