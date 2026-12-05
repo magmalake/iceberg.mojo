@@ -475,7 +475,7 @@ struct _Builder(Movable):
             )
         var source_id = schema.flat[at].id
         ref node = schema.store.nodes[schema.flat[at].type]
-        if node.kind != TK_PRIMITIVE:
+        if node.kind != TK_PRIMITIVE or node.prim == P_VARIANT:
             raise Error(
                 "iceberg: cannot partition by '"
                 + source

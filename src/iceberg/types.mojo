@@ -277,6 +277,14 @@ struct TypeStore(Copyable, Movable):
     def is_nested(self, i: Int) -> Bool:
         return self.nodes[i].kind != TK_PRIMITIVE
 
+    def is_variant(self, i: Int) -> Bool:
+        """The v3 `variant`: kept as a primitive kind here, but neither a
+        primitive nor a nested type to the spec, and a struct in Arrow."""
+        return (
+            self.nodes[i].kind == TK_PRIMITIVE
+            and self.nodes[i].prim == P_VARIANT
+        )
+
     def type_name(self, i: Int) -> String:
         """The Iceberg JSON spelling of a primitive; the kind for nested types.
         """

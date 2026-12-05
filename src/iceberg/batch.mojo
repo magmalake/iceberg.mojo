@@ -77,6 +77,7 @@ from .types import (
     TypeStore,
 )
 from .values import Datum, datum_from_json_prim
+from .variant import append_variant_json
 
 
 struct ColumnBuilder(Copyable, Movable, Sized):
@@ -207,6 +208,13 @@ struct ColumnBuilder(Copyable, Movable, Sized):
         if t.kind != TK_PRIMITIVE:
             raise Error(
                 "iceberg: cannot build a nested column ('" + f.name + "')"
+            )
+        if schema.store.is_variant(f.type):
+            raise Error(
+                "iceberg: '"
+                + f.name
+                + "' is a variant; build it with NestedBuilder (one JSON"
+                " value per row) or parquet.variant_arrow.VariantColumnBuilder"
             )
         return Self(
             f.name,
@@ -723,7 +731,9 @@ struct NestedBuilder(Copyable, Movable, Sized):
 
     Structs are objects keyed by field **name**, lists are arrays, and a map is
     either `{"keys": [...], "values": [...]}` — the spec's own shape — or a
-    plain object when its keys are strings.
+    plain object when its keys are strings. A `variant` takes any JSON value,
+    encoded by parquet.mojo's `variant_from_json`; a JSON `null` in its place
+    is a null cell.
     """
 
     var name: String
@@ -791,8 +801,16 @@ struct NestedBuilder(Copyable, Movable, Sized):
             self.field_id,
             self.nullable,
         )
+        var whole_variant = self.ctype.store.is_variant(self.ctype.type)
         for r in range(len(self.rows)):
             var doc = parse_json(self.rows[r])
+            if whole_variant:
+                # The row's own text, not a re-serialisation of it, so
+                # numbers keep exactly the spelling the caller gave.
+                append_variant_json(
+                    arena, root, self.rows[r], not doc.is_null(doc.root)
+                )
+                continue
             push_json(
                 arena, root, self.ctype.store, self.ctype.type, doc, doc.root
             )
@@ -811,6 +829,13 @@ def push_json(
     """Append one JSON value to a (possibly nested) Arrow array."""
     ref t = store.nodes[ti]
     var present = at >= 0 and not doc.is_null(at)
+    if store.is_variant(ti):
+        # Any JSON value; a JSON `null` here is a null cell, as for every
+        # other type, and a variant null only inside an object or array.
+        append_variant_json(
+            arena, node, doc.dump(at) if present else String(""), present
+        )
+        return
     if t.kind == TK_PRIMITIVE:
         var d = Datum.none()
         if present:
