@@ -97,11 +97,17 @@ from iceberg.delete import (
     PROP_DELETE_MODE,
     delete_mode_of,
 )
+from iceberg import ColumnTree  # beside batch_of_columns, in the package
 from iceberg.batch import (
     ColumnBuilder,
     NestedBuilder,
     batch_of,
     batch_of_columns,
+    bools_at,
+    floats_at,
+    ints_at,
+    list_at,
+    strings_at,
 )
 from iceberg.util import now_ms, random_long, uuid4, zero_pad
 from iceberg.inspect import (
@@ -174,6 +180,7 @@ from parquet.arrow import (
 )
 from iceberg.kernels import (
     extract_datum,
+    int_at,
     filter_array,
     sel_and,
     sel_any,
@@ -9135,6 +9142,356 @@ def test_column_builder_appends_without_datums() raises:
     var wrong = ColumnBuilder.of(schema, 2)
     with assert_raises(contains="not an integer"):
         wrong.add_int(1)
+
+
+# ── list<primitive> columns through ColumnBuilder ────────────────────────────
+comptime LIST_SCHEMA = String(
+    '{"schema-id":0,"type":"struct","fields":['
+    '{"id":1,"name":"id","required":true,"type":"long"},'
+    '{"id":2,"name":"tags","required":false,"type":'
+    '{"type":"list","element-id":10,"element":"string",'
+    '"element-required":false}},'
+    '{"id":3,"name":"nums","required":false,"type":'
+    '{"type":"list","element-id":11,"element":"long",'
+    '"element-required":true}},'
+    '{"id":4,"name":"scores","required":false,"type":'
+    '{"type":"list","element-id":12,"element":"double",'
+    '"element-required":false}},'
+    '{"id":5,"name":"flags","required":false,"type":'
+    '{"type":"list","element-id":13,"element":"boolean",'
+    '"element-required":false}},'
+    '{"id":6,"name":"days","required":true,"type":'
+    '{"type":"list","element-id":14,"element":"date",'
+    '"element-required":false}}]}'
+)
+"""One list column per direct appender, plus `date` through `add_ints`;
+`nums` has required elements and `days` is itself required."""
+
+comptime LIST_COLUMNS = 5
+comptime LIST_BIG_ROW = 18
+comptime LIST_BIG_BYTES = 300000
+
+
+def list_cell(i: Int, column: Int) -> Optional[List[Datum]]:
+    """Row `i` of list column `column` (2..6): null lists, empty lists and
+    null elements scattered so that no two columns line up."""
+    var out = List[Datum]()
+    if column == 2:
+        if i % 7 == 3:
+            return None
+        if i % 7 == 5:
+            return out^
+        for k in range(i % 4 + 1):
+            out.append(Datum.string_("t" + String(i) + "." + String(k)))
+        if i % 11 == 4:
+            out.append(Datum.none())
+        if i == LIST_BIG_ROW:
+            out.append(Datum.string_(String("x") * LIST_BIG_BYTES))
+    elif column == 3:
+        if i % 6 == 2:
+            return None
+        if i % 6 == 4:
+            return out^
+        out.append(Datum.long_(Int64(i)))
+        out.append(Datum.long_(-Int64(i)))
+        out.append(Datum.long_(Int64(i) * 1000000000000))
+    elif column == 4:
+        if i % 5 == 1:
+            return None
+        for k in range(i % 3):
+            out.append(Datum.double_(Float64(i) * 0.25 + Float64(k)))
+        if i % 8 == 6:
+            out.append(Datum.none())
+    elif column == 5:
+        if i % 9 == 0:
+            return None
+        for k in range(i % 4):
+            out.append(Datum.bool_((i + k) % 2 == 0))
+        if i % 10 == 7:
+            out.append(Datum.none())
+    else:
+        for k in range(i % 3):
+            out.append(Datum.integral(P_DATE, Int64(19723 + i + k)))
+        if i % 12 == 5:
+            out.append(Datum.none())
+    return out^
+
+
+def _has_null_element(values: List[Datum]) -> Bool:
+    for k in range(len(values)):
+        if not values[k].valid:
+            return True
+    return False
+
+
+def add_list_cell(
+    mut b: ColumnBuilder, column: Int, cell: Optional[List[Datum]]
+) raises:
+    """One row through the typed appenders, or `add_datums` when the row
+    holds a null element."""
+    if not cell:
+        b.add_null()
+        return
+    ref v = cell.value()
+    if _has_null_element(v):
+        b.add_datums(v)
+    elif column == 2:
+        var s = List[String]()
+        for k in range(len(v)):
+            s.append(v[k].s)
+        b.add_strings(s)
+    elif column == 3 or column == 6:
+        var s = List[Int64]()
+        for k in range(len(v)):
+            s.append(v[k].i)
+        b.add_ints(s)
+    elif column == 4:
+        var s = List[Float64]()
+        for k in range(len(v)):
+            s.append(v[k].f)
+        b.add_floats(s)
+    else:
+        var s = List[Bool]()
+        for k in range(len(v)):
+            s.append(v[k].i != 0)
+        b.add_bools(s)
+
+
+def list_batch(schema: Schema, start: Int, n: Int) raises -> RecordBatch:
+    """Rows `start ..< start + n`, built by `ColumnBuilder` and `batch_of`."""
+    var cols = List[ColumnBuilder]()
+    cols.append(ColumnBuilder.of(schema, 1))
+    for c in range(2, 2 + LIST_COLUMNS):
+        cols.append(ColumnBuilder.of(schema, c))
+    for i in range(start, start + n):
+        cols[0].add_int(Int64(i))
+        for c in range(2, 2 + LIST_COLUMNS):
+            add_list_cell(cols[c - 1], c, list_cell(i, c))
+    return batch_of(cols)
+
+
+def list_json(cell: Optional[List[Datum]]) -> String:
+    if not cell:
+        return String("null")
+    ref v = cell.value()
+    var out = String("[")
+    for k in range(len(v)):
+        if k > 0:
+            out += ","
+        out += v[k].to_json()
+    return out + "]"
+
+
+def list_batch_by_json(
+    schema: Schema, start: Int, n: Int
+) raises -> RecordBatch:
+    """The same rows the old way: one JSON cell per row through
+    `NestedBuilder` and `batch_of_columns` — the oracle `list_batch` must
+    equal buffer for buffer."""
+    var ids = ColumnBuilder.of(schema, 1)
+    var nested = List[NestedBuilder]()
+    for c in range(2, 2 + LIST_COLUMNS):
+        nested.append(NestedBuilder.of(schema, c))
+    for i in range(start, start + n):
+        ids.add_int(Int64(i))
+        for c in range(2, 2 + LIST_COLUMNS):
+            nested[c - 2].add(list_json(list_cell(i, c)))
+    var trees: List[ColumnTree] = [ids.build_tree()]
+    for c in range(LIST_COLUMNS):
+        trees.append(nested[c].build())
+    return batch_of_columns(trees^)
+
+
+def _assert_list_row(
+    batch: RecordBatch, column: Int, row: Int, i: Int, what: String
+) raises:
+    """Row `row` of `batch` read back through the list readers equals
+    `list_cell(i, schema column)`, where batch column `column` holds schema
+    column `column + 1`."""
+    var want = list_cell(i, column + 1)
+    var c = list_at(batch, column, row)
+    if not want:
+        assert_true(c.is_null(), what + " null list")
+        assert_equal(len(c), 0, what + " null list has no elements")
+        return
+    assert_true(not c.is_null(), what + " not a null list")
+    ref v = want.value()
+    assert_equal(len(c), len(v), what + " length")
+    for k in range(len(v)):
+        assert_equal(c.is_valid(batch, k), v[k].valid, what + " element null")
+    if column + 1 == 2:
+        var got = strings_at(batch, column, row).value().copy()
+        for k in range(len(v)):
+            assert_equal(got[k], v[k].s if v[k].valid else String(), what)
+    elif column + 1 == 3 or column + 1 == 6:
+        var got = ints_at(batch, column, row).value().copy()
+        for k in range(len(v)):
+            assert_equal(got[k], v[k].i if v[k].valid else 0, what)
+    elif column + 1 == 4:
+        var got = floats_at(batch, column, row).value().copy()
+        for k in range(len(v)):
+            assert_equal(got[k], v[k].f if v[k].valid else 0.0, what)
+    else:
+        var got = bools_at(batch, column, row).value().copy()
+        for k in range(len(v)):
+            assert_equal(got[k], v[k].valid and v[k].i != 0, what)
+
+
+def test_column_builder_list_columns_match_nested_builder() raises:
+    """`add_strings` / `add_ints` / `add_floats` / `add_bools` /
+    `add_datums` / `add_null` on a `list<primitive>` builder, through
+    `batch_of`, give exactly the arrays `NestedBuilder` gives for the same
+    rows as JSON — element ids and `element-required` from the schema — and
+    the readers give the rows back, a null list apart from an empty one."""
+    var schema = Schema.parse(LIST_SCHEMA)
+    comptime N = 300
+    var direct = list_batch(schema, 0, N)
+    var oracle = list_batch_by_json(schema, 0, N)
+    assert_equal(direct.num_rows, N)
+    assert_equal(len(direct.roots), 1 + LIST_COLUMNS)
+    for k in range(len(direct.roots)):
+        var what = String("column ", k)
+        ref a = direct.column(k)
+        ref b = oracle.column(k)
+        _assert_same_array(a, b, what)
+        assert_equal(a.name, b.name, what + " name")
+        assert_equal(len(a.children), len(b.children), what + " children")
+        if k == 0:
+            continue
+        assert_equal(a.type.id, AT_LIST, what)
+        ref ea = direct.arena.nodes[a.children[0]]
+        ref eb = oracle.arena.nodes[b.children[0]]
+        _assert_same_array(ea, eb, what + " element")
+        assert_equal(ea.name, eb.name, what + " element name")
+        assert_equal(Int(ea.field_id), 9 + k, what + " element id")
+    assert_false(direct.arena.nodes[direct.column(2).children[0]].nullable)
+    assert_true(direct.arena.nodes[direct.column(1).children[0]].nullable)
+    assert_false(direct.column(5).nullable)
+    assert_true(direct.column(1).nullable)
+    for r in range(N):
+        for k in range(1, 1 + LIST_COLUMNS):
+            _assert_list_row(direct, k, r, r, String("row ", r, " column ", k))
+    # The big string is there whole.
+    var big = strings_at(direct, 1, LIST_BIG_ROW).value().copy()
+    assert_equal(big[len(big) - 1].byte_length(), LIST_BIG_BYTES)
+    # A null list and an empty one, read back.
+    assert_false(Bool(strings_at(direct, 1, 3)))
+    assert_equal(len(strings_at(direct, 1, 5).value()), 0)
+    assert_false(Bool(ints_at(direct, 2, 2)))
+    assert_equal(len(ints_at(direct, 2, 4).value()), 0)
+    # Built on its own, a list column is a `ColumnTree`.
+    var tags = ColumnBuilder.of(schema, 2)
+    tags.add_strings(["a", "b"])
+    tags.add_null()
+    var tree = tags.build_tree()
+    assert_equal(tree.length(), 2)
+    assert_equal(len(tree.arena.nodes), 2)
+    assert_equal(tree.arena.nodes[0].length, 2)
+
+
+def test_column_builder_list_columns_refuse_the_wrong_call() raises:
+    """Each list appender checks the element type; the scalar appenders
+    refuse a list column, the list ones a scalar column, and a required
+    element refuses a null."""
+    var schema = Schema.parse(LIST_SCHEMA)
+    var nums = ColumnBuilder.of(schema, 3)
+    with assert_raises(contains="not a string"):
+        nums.add_strings(["a"])
+    with assert_raises(contains="not a float"):
+        nums.add_floats([1.0])
+    with assert_raises(contains="not a boolean"):
+        nums.add_bools([True])
+    with assert_raises(contains="which is a list"):
+        nums.add_int(1)
+    with assert_raises(contains="are required"):
+        nums.add_datums([Datum.long_(1), Datum.none()])
+    assert_equal(len(nums), 0)
+    nums.add_ints([1, 2])
+    with assert_raises(contains="use build_tree"):
+        _ = nums.build()
+    var tags = ColumnBuilder.of(schema, 2)
+    with assert_raises(contains="not an integer"):
+        tags.add_ints([1])
+    tags.add(Datum.string_("a"))
+    with assert_raises(contains="which is a list"):
+        _ = tags.build_tree()
+    var ids = ColumnBuilder.of(schema, 1)
+    with assert_raises(contains="not a list"):
+        ids.add_strings(["a"])
+    var tables = Schema.parse(NESTED_WRITE_SCHEMA)
+    with assert_raises(contains="cannot build a nested column"):
+        _ = ColumnBuilder.of(tables, 2)
+    var batch = list_batch(schema, 0, 3)
+    with assert_raises(contains="not a list"):
+        _ = list_at(batch, 0, 0)
+    with assert_raises(contains="not a string"):
+        _ = strings_at(batch, 2, 0)
+
+
+def test_list_columns_append_and_scan_back() raises:
+    """A table whose list columns were built by `ColumnBuilder`, appended
+    twice, reads back through a scan and the list readers row for row, and
+    each element leaf's metrics say what the rows imply: one value per
+    element, and one null value for every null **or empty** list."""
+    var catalog = fresh_catalog(String("list_columns"))
+    var schema = Schema.parse(LIST_SCHEMA)
+    var table = catalog.create_table(
+        String("db"),
+        String("t"),
+        schema,
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        2,
+    )
+    comptime N = 120
+    for b in range(2):
+        var batches = List[RecordBatch]()
+        batches.append(list_batch(schema, b * N, N))
+        var tx = table.new_append()
+        tx.add_batches(batches)
+        _ = tx.commit()
+        table.refresh()
+    var batch = table.scan().to_table().to_batch()
+    assert_equal(batch.num_rows, 2 * N)
+    var seen = List[Bool]()
+    seen.resize(2 * N, False)
+    for r in range(batch.num_rows):
+        var i = Int(int_at(batch.column(0), r))
+        seen[i] = True
+        for k in range(1, 1 + LIST_COLUMNS):
+            _assert_list_row(batch, k, r, i, String("id ", i, " column ", k))
+    for i in range(2 * N):
+        assert_true(seen[i], String("id ", i))
+    # The element leaves' counts, summed over the data files.
+    var values = List[Int64]()
+    var nulls = List[Int64]()
+    values.resize(LIST_COLUMNS, 0)
+    nulls.resize(LIST_COLUMNS, 0)
+    var tasks = table.scan().plan_files()
+    for t in range(len(tasks)):
+        ref df = tasks[t].data_file
+        for m in range(len(df.metrics)):
+            var id = df.metrics[m].field_id
+            if id >= 10 and id < 10 + LIST_COLUMNS:
+                assert_true(df.metrics[m].has_value_count)
+                values[id - 10] += df.metrics[m].value_count
+                nulls[id - 10] += df.metrics[m].null_value_count
+    for c in range(LIST_COLUMNS):
+        var want_values: Int64 = 0
+        var want_nulls: Int64 = 0
+        for i in range(2 * N):
+            var cell = list_cell(i, c + 2)
+            if not cell or len(cell.value()) == 0:
+                want_values += 1
+                want_nulls += 1
+                continue
+            ref v = cell.value()
+            want_values += Int64(len(v))
+            for k in range(len(v)):
+                if not v[k].valid:
+                    want_nulls += 1
+        assert_equal(values[c], want_values, String("value count ", 10 + c))
+        assert_equal(nulls[c], want_nulls, String("null count ", 10 + c))
 
 
 # ══ metadata tables vs PyIceberg's `table.inspect` ══════════════════════════
