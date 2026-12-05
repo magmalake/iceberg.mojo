@@ -1379,6 +1379,32 @@ and raises what the read raised.
 the result fits: they are the convenient shape, and the measurements above put
 `to_batches` and the reader within a few percent of each other on time.
 
+**What a reader holds is a wave of tasks, not a batch.** A task is decoded
+whole before its first batch is handed out, so `batch_size` does not bound
+memory; `files_at_once` tasks are read together, and with `overlap_io` the
+next group is fetched while this one decodes. A reader therefore holds about
+`2 × files_at_once` tasks' bytes, plus their decoded rows. On one data file
+that only bounds anything once the file is split
+(`TableScan.with_split_size`); an unsplit file is one task. Since #138 a split
+task maps its file-length read buffer itself and unmaps it when done: the
+allocator's buffer, reused from one split to the next on macOS, used to keep
+every page any split had filled, so the scan grew to the file. `pixi run
+scan-memory` measures it; 60M rows of four `long`s, one 1.8 GB file of 60 row
+groups or 60 files of one, batches of 65 536 rows, peak RSS from
+`/usr/bin/time -l` on an M4 Mac mini:
+
+| table | `files_at_once` | before | after |
+|---|---:|---:|---:|
+| one file, 32 MiB splits (30 tasks) | 1 | 2060 MB, 1.64 s | **228 MB, 0.39 s** |
+| one file, 128 MiB splits (12 tasks) | 1 | 2243 MB, 0.90 s | **503 MB, 0.39 s** |
+| 60 files | 1 | 107 MB, 0.32 s | 106 MB, 0.28 s |
+| one file, 32 MiB splits | 8 (default) | 3353 MB, 1.70 s | 1452 MB, 0.45 s |
+| one file, unsplit (1 task) | 8 | 3776 MB, 0.48 s | 3719 MB, 0.53 s |
+
+The time a split saved came from the same fix's other half: every task used
+to build a delete flag per row of its *file*, and walk it, even with no
+deletes to apply.
+
 ### Nested columns
 
 The same benchmark over 200 000 rows of `id long`, `addr struct<city string,

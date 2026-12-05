@@ -42,6 +42,9 @@ every delete by sequence number and partition.
 """
 
 from std.collections import Dict
+from std.ffi import external_call
+from std.memory import unsafe_memcpy
+from std.sys.info import CompilationTarget
 
 from parquet import (
     ParquetReader,
@@ -1652,11 +1655,107 @@ def _split_row_groups(
     return groups^
 
 
+comptime _PROT_READ_WRITE: Int32 = 3
+comptime _MAP_PRIVATE: Int32 = 0x02
+
+
+def _map_anonymous() -> Int32:
+    comptime if CompilationTarget.is_linux():
+        return _MAP_PRIVATE | 0x20
+    else:
+        return _MAP_PRIVATE | 0x1000
+
+
+struct SparseFile(Movable):
+    """A data file's bytes at their file offsets, in pages of its own.
+
+    `ParquetReader` addresses every page by its absolute file offset, so a
+    read that fetches only some column chunks still needs a buffer the length
+    of the whole file, with the footer and the fetched chunks written where
+    they lie and the gaps never touched. That buffer used to be a `List` from
+    the allocator, and on macOS the allocator hands a freed block of that size
+    straight back to the next request without returning its pages: when every
+    split of one large file is its own task, each task fills a different
+    stretch of the same reused block and the scan's resident size climbs to
+    the whole file (#138).
+
+    This maps the buffer anonymously instead and unmaps it when the task is
+    done, so its pages go back to the system then and a task holds only what
+    it wrote: its footer and its own chunks.
+    """
+
+    var addr: Int
+    var size: Int
+
+    def __init__(out self):
+        """No buffer: the reader owns the whole file instead."""
+        self.addr = 0
+        self.size = 0
+
+    def __init__(out self, size: Int) raises:
+        var addr = Int(
+            external_call["mmap", Int](
+                0, size, _PROT_READ_WRITE, _map_anonymous(), Int32(-1), Int64(0)
+            )
+        )
+        if addr == -1 or addr == 0:
+            raise Error(
+                String("iceberg: cannot map a ", size, "-byte read buffer")
+            )
+        self.addr = addr
+        self.size = size
+
+    def __init__(out self, *, deinit move: Self):
+        self.addr = move.addr
+        self.size = move.size
+
+    def __del__(deinit self):
+        if self.size > 0:
+            _ = external_call["munmap", Int32](self.addr, self.size)
+
+    def write(self, offset: Int, src: Span[UInt8, _]) raises:
+        """Writes `src` at absolute file offset `offset`."""
+        if offset < 0 or offset + len(src) > self.size:
+            raise Error(
+                String(
+                    "iceberg: ",
+                    len(src),
+                    " bytes at ",
+                    offset,
+                    " do not fit inside a ",
+                    self.size,
+                    "-byte file",
+                )
+            )
+        if len(src) == 0:
+            return
+        unsafe_memcpy(
+            dest=Pointer[UInt8, MutAnyOrigin](
+                unsafe_from_address=self.addr + offset
+            ),
+            src=src.unsafe_ptr(),
+            count=len(src),
+        )
+
+    def bytes(self) -> Span[UInt8, ImmAnyOrigin]:
+        """The whole buffer, for `ParquetReader.from_span`: valid only as long
+        as this lives, which `OpenDataFile` sees to by holding both."""
+        return Span[UInt8, ImmAnyOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmAnyOrigin](
+                unsafe_from_address=self.addr
+            ),
+            length=self.size,
+        )
+
+
 struct OpenDataFile(Movable):
     """A data file between `open_data_file` and `decode`."""
 
     var data_file: DataFile
     var reader: ParquetReader[AllCodecs]
+    var buffer: SparseFile
+    """The bytes `reader` reads, when it does not own them: see
+    `SparseFile`. Empty when the reader holds the whole file."""
     var sparse: Bool
     """The reader holds the footer alone: `needed()` has to be filled."""
     var residual: Expr
@@ -1674,6 +1773,7 @@ struct OpenDataFile(Movable):
         out self,
         var data_file: DataFile,
         var reader: ParquetReader[AllCodecs],
+        var buffer: SparseFile,
         sparse: Bool,
         var residual: Expr,
         trivial: Bool,
@@ -1688,6 +1788,7 @@ struct OpenDataFile(Movable):
     ):
         self.data_file = data_file^
         self.reader = reader^
+        self.buffer = buffer^
         self.sparse = sparse
         self.residual = residual^
         self.trivial = trivial
@@ -1715,9 +1816,12 @@ struct OpenDataFile(Movable):
         return out^
 
     def fill(mut self, ranges: List[ByteRange], bufs: List[List[UInt8]]) raises:
-        """Writes the fetched `needed()` ranges into the reader."""
+        """Writes the fetched `needed()` ranges into the reader's buffer."""
         for k in range(len(ranges)):
-            self.reader.fill_range(ranges[k].offset, Span(bufs[k]))
+            if self.buffer.size > 0:
+                self.buffer.write(ranges[k].offset, Span(bufs[k]))
+            else:
+                self.reader.fill_range(ranges[k].offset, Span(bufs[k]))
         self.sparse = False
 
     def decode(
@@ -2113,9 +2217,22 @@ def open_data_file(
     # 32.5 ms -> 26.6 ms for four). `_load_footer` falls back to the whole
     # file whenever anything about the footer is unexpected, so the second
     # step is an optimisation and never a correctness condition.
+    #
+    # A split of a file gets its file-length buffer from `SparseFile` rather
+    # than from the allocator; see there for why. A whole file keeps the
+    # allocator's buffer, which a scan of many files reuses from one file to
+    # the next without faulting its pages in again.
+    var is_split = length > 0 and not (
+        start <= 0 and start + length >= data_file.file_size_in_bytes
+    )
     var sparse = False
-    var footer_only = _load_footer(io, data_file, sparse, tail^)
-    var reader = ParquetReader[AllCodecs](footer_only^)
+    var buffer = SparseFile()
+    var whole = _load_footer(io, data_file, sparse, buffer, is_split, tail^)
+    var reader: ParquetReader[AllCodecs]
+    if buffer.size > 0:
+        reader = ParquetReader[AllCodecs].from_span(buffer.bytes())
+    else:
+        reader = ParquetReader[AllCodecs](whole^)
 
     # Honour the task's byte range, if it has one. `split_offsets[i]` is the
     # file offset of row group `i`, so a task covering [start, start+length)
@@ -2296,12 +2413,28 @@ def open_data_file(
     if len(task_groups) > 0:
         reader.select_row_groups(task_groups.copy())
 
-    var deleted = _position_delete_bitmap(
-        io, data_file.file_path, data_file.record_count, delete_files, options
-    )
+    # One flag per row of the *file*, so only when a position delete or a
+    # deletion vector can set one: built for every task, it cost each split
+    # of a large file the whole file's row count in memory and in the scan
+    # `decode` makes of it. Empty reads as "nothing deleted".
+    var deleted = List[Bool]()
+    for k in range(len(delete_files)):
+        if (
+            delete_files[k].is_deletion_vector()
+            or delete_files[k].is_position_delete()
+        ):
+            deleted = _position_delete_bitmap(
+                io,
+                data_file.file_path,
+                data_file.record_count,
+                delete_files,
+                options,
+            )
+            break
     return OpenDataFile(
         data_file.copy(),
         reader^,
+        buffer^,
         sparse,
         residual^,
         trivial,
@@ -2485,21 +2618,25 @@ def _load_footer(
     io: FileIO,
     data_file: DataFile,
     mut sparse: Bool,
+    mut buffer: SparseFile,
+    mapped: Bool,
     var tail: List[UInt8] = List[UInt8](),
 ) raises -> List[UInt8]:
-    """A file-length buffer holding the footer, ready to be filled in.
+    """A file-length buffer holding the footer, ready to be filled in: in
+    `buffer` when `mapped`, returned otherwise.
 
     One range request for the file's last `FOOTER_PREFETCH` bytes — a second
     only when the footer is larger — is enough to build a `ParquetReader` and
     resolve a projection against it. The
     chunks that projection reaches are fetched afterwards, by the caller,
-    through `ParquetReader.fill_range`.
+    through `OpenDataFile.fill`.
 
     `sparse` comes back True when the buffer holds the footer alone and the
     chunks still have to be fetched, and False when anything unexpected about
-    the footer made this read the whole file instead — in which case the
-    caller skips the second step. That is the only fallback there is: this
-    never guesses which bytes a scan will want.
+    the footer made this read the whole file instead — returned, for the
+    reader to own — in which case the caller skips the second step. That is
+    the only fallback there is: this never guesses which bytes a scan will
+    want.
     """
     sparse = False
     var size = Int(data_file.file_size_in_bytes)
@@ -2531,7 +2668,14 @@ def _load_footer(
     if len(footer) != size - footer_start:
         return io.read_all(data_file.file_path)
     sparse = True
-    return footer_only_buffer(size, footer_start, Span(footer))
+    if not mapped:
+        return footer_only_buffer(size, footer_start, Span(footer))
+    # The magic and the footer where they lie, and nothing between them.
+    var magic: List[UInt8] = [0x50, 0x41, 0x52, 0x31]
+    buffer = SparseFile(size)
+    buffer.write(0, Span(magic))
+    buffer.write(footer_start, Span(footer))
+    return List[UInt8]()
 
 
 # ── statistics predicates ───────────────────────────────────────────────────
