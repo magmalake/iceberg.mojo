@@ -25,6 +25,13 @@ checks:
     layer: file metadata keys, entry statuses, inherited sequence numbers and
     the row-id ranges.
 
+The `evo` namespace holds tables whose partition spec this library changed
+between appends. For those PyIceberg, applying the same changes to a scratch
+table of its own, says what the specs must be; PyIceberg and DuckDB read the
+rows, with and without a filter; PyIceberg plans the same files we planned
+for each filter; and every data file's partition tuple is what PyIceberg's
+transforms of its spec give for each of the file's rows.
+
 Finally it does the interop in the other direction: PyIceberg *appends* to a
 table we created, which the Mojo reader then has to read.
 
@@ -1353,6 +1360,214 @@ def verify_expired_table(name, table_dir, con, expect):
             "files": len(referenced), "metadata_files": len(md_files)}
 
 
+# ── partition spec evolution ────────────────────────────────────────────────
+# `evo.*`: ids 0..5 written under identity(region) (spec 0), then `region`
+# removed and day(ts) + bucket[4](id) added (spec 1), then the rest.
+EVO_STEP_1 = "remove region; add day(ts), bucket[4](id)"
+EVO_STEP_2 = "add identity(region) back; remove ts_day"
+ALL18 = list(range(18))
+EVO_CASES = {
+    "spec_v2": {"ids": ALL18, "steps": [EVO_STEP_1, EVO_STEP_2]},
+    "spec_v3": {"ids": ALL18, "steps": [EVO_STEP_1, EVO_STEP_2]},
+    "mor_v2": {"ids": [i for i in ALL18 if i not in (5, 8)], "steps": [EVO_STEP_1]},
+    "mor_v3": {"ids": [i for i in ALL18 if i not in (5, 8)], "steps": [EVO_STEP_1]},
+    "cow_v2": {"ids": [i for i in ALL18 if i not in (5, 8)], "steps": [EVO_STEP_1]},
+    "cow_v3": {"ids": [i for i in ALL18 if i not in (5, 8)], "steps": [EVO_STEP_1]},
+    "ovw_v2": {"ids": list(range(8, 18)) + [100, 101, 102], "steps": [EVO_STEP_1]},
+    "exp_v2": {"ids": [i for i in ALL18 if i not in (5, 8)], "steps": [EVO_STEP_1],
+               "snapshots": 1},
+}
+EVO_FILTERS = {
+    "region_eu": (("EqualTo", "region", "eu"), lambda i: row_for(i)[0] == "eu"),
+    "ts_early": (
+        ("LessThan", "ts", "2024-01-02T00:00:00"),
+        lambda i: row_for(i)[2] < (DAY_2024_01_01 + 1) * MICROS_PER_DAY,
+    ),
+    "id_7": (("EqualTo", "id", 7), lambda i: i == 7),
+}
+
+
+def _expr(spec):
+    from pyiceberg import expressions
+
+    op, name, value = spec
+    return getattr(expressions, op)(name, value)
+
+
+def _spec_layout(metadata):
+    return (
+        metadata.default_spec_id,
+        metadata.last_partition_id,
+        [
+            (s.spec_id, [(f.source_id, f.field_id, str(f.transform), f.name)
+                         for f in s.fields])
+            for s in metadata.partition_specs
+        ],
+    )
+
+
+_SPEC_ORACLES = {}
+
+
+def pyiceberg_spec_oracle(steps):
+    """The specs PyIceberg's own `update_spec` commits for `steps`, on a
+    scratch v2 table with the same schema and starting spec. Format v2: the
+    v3 tables follow Java, which brings an old field id back on v3 as on v2
+    (PyIceberg 0.11.1 only on v2, and it cannot write v3 at all)."""
+    key = tuple(steps)
+    if key in _SPEC_ORACLES:
+        return _SPEC_ORACLES[key]
+    import tempfile
+
+    from pyiceberg.catalog.sql import SqlCatalog
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.schema import Schema
+    from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform
+    from pyiceberg.types import (BooleanType, DoubleType, LongType, NestedField,
+                                 StringType, TimestampType)
+
+    d = tempfile.mkdtemp()
+    cat = SqlCatalog("oracle", uri="sqlite:///%s/c.db" % d, warehouse="file://" + d)
+    cat.create_namespace("o")
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "region", StringType(), required=True),
+        NestedField(3, "amount", DoubleType(), required=False),
+        NestedField(4, "ts", TimestampType(), required=False),
+        NestedField(5, "ok", BooleanType(), required=False),
+    )
+    t = cat.create_table(
+        "o.t", schema,
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "region")),
+    )
+    for step in steps:
+        with t.update_spec() as u:
+            if step == EVO_STEP_1:
+                u.remove_field("region")
+                u.add_field("ts", DayTransform())
+                u.add_field("id", BucketTransform(4))
+            else:
+                u.add_field("region", IdentityTransform())
+                u.remove_field("ts_day")
+        t = cat.load_table("o.t")
+    _SPEC_ORACLES[key] = _spec_layout(t.metadata)
+    cat.close()
+    return _SPEC_ORACLES[key]
+
+
+def _strip(p):
+    return p[len("file://"):] if p.startswith("file://") else p
+
+
+def _partition_check(name, t):
+    """Every live data file's partition tuple, under the spec its manifest
+    names, is what PyIceberg's transforms give for each of its rows."""
+    import pyarrow.parquet as pq
+
+    schema = t.schema()
+    specs = t.specs()
+    files = 0
+    for task in t.scan().plan_files():
+        df = task.file
+        spec = specs[df.spec_id]
+        check(len(df.partition) == len(spec.fields),
+              "evo.%s: %s has %d partition values under spec %d" % (
+                  name, df.file_path, len(df.partition), df.spec_id))
+        tbl = pq.read_table(_strip(df.file_path))
+        want = None
+        for f in spec.fields:
+            src = schema.find_field(f.source_id)
+            col = tbl.column(src.name)
+            if col.type.equals(__import__("pyarrow").timestamp("us")):
+                col = col.cast("int64")
+            fn = f.transform.transform(src.field_type)
+            got = {fn(v) for v in col.to_pylist()}
+            check(len(got) == 1, "evo.%s: %s mixes partitions %s" % (name, df.file_path, got))
+            want = (want or ()) + (got.pop(),)
+        have = tuple(df.partition[i] for i in range(len(spec.fields)))
+        check(have == (want or ()),
+              "evo.%s: %s partition %r, PyIceberg's transforms give %r" % (
+                  name, df.file_path, have, want))
+        files += 1
+    return files
+
+
+def _summary_check(name, t):
+    """Each manifest is of one spec, and its partition summaries bound the
+    partition values of the files in it."""
+    from pyiceberg.conversions import from_bytes
+
+    schema = t.schema()
+    specs = t.specs()
+    seen = set()
+    for mf in t.current_snapshot().manifests(t.io):
+        spec = specs[mf.partition_spec_id]
+        seen.add(mf.partition_spec_id)
+        ptype = spec.partition_type(schema)
+        entries = mf.fetch_manifest_entry(t.io, discard_deleted=False)
+        check(len(mf.partitions or []) == len(spec.fields),
+              "evo.%s: manifest of spec %d has %d summaries" % (
+                  name, mf.partition_spec_id, len(mf.partitions or [])))
+        for i, summary in enumerate(mf.partitions or []):
+            values = [e.data_file.partition[i] for e in entries
+                      if e.data_file.partition[i] is not None]
+            if not values:
+                continue
+            ftype = ptype.fields[i].field_type
+            lo = from_bytes(ftype, summary.lower_bound)
+            hi = from_bytes(ftype, summary.upper_bound)
+            check(lo <= min(values) and max(values) <= hi,
+                  "evo.%s: summary %d [%r, %r] does not bound %r" % (
+                      name, i, lo, hi, values))
+    return sorted(seen)
+
+
+def verify_evolved_table(name, table_dir, con, case, plans):
+    from pyiceberg.table import StaticTable
+
+    meta = latest_metadata(table_dir)
+    t = StaticTable.from_metadata("file://" + meta)
+    want = rows_of(case["ids"])
+    compare("evo.%s/pyiceberg" % name, pyiceberg_rows(t), want)
+    facts = {"name": "evo." + name, "rows": len(want)}
+    if con is not None:
+        try:
+            compare("evo.%s/duckdb" % name, duckdb_rows(con, meta), want)
+            facts["duckdb_rows"] = len(want)
+        except Failure:
+            raise
+        except Exception as e:
+            facts["duckdb_error"] = str(e).split("\n")[0]
+
+    oracle = pyiceberg_spec_oracle(case["steps"])
+    got = _spec_layout(t.metadata)
+    check(got == oracle, "evo.%s: specs %r, PyIceberg commits %r" % (name, got, oracle))
+    if "snapshots" in case:
+        check(len(t.metadata.snapshots) == case["snapshots"],
+              "evo.%s: %d snapshots" % (name, len(t.metadata.snapshots)))
+
+    for key, (expr, keep) in EVO_FILTERS.items():
+        ids = sorted(i for i in case["ids"] if keep(i))
+        scan = t.scan(row_filter=_expr(expr))
+        rows = sorted(r["id"] for r in scan.to_arrow().to_pylist())
+        check(rows == ids, "evo.%s/%s: PyIceberg reads ids %s, wrote %s" % (
+            name, key, rows, ids))
+        theirs = sorted(_strip(task.file.file_path) for task in scan.plan_files())
+        ours = sorted(_strip(p) for p in plans[key])
+        check(theirs == ours, "evo.%s/%s: we plan %s, PyIceberg plans %s" % (
+            name, key, ours, theirs))
+        if con is not None and "duckdb_rows" in facts:
+            sql = {"region_eu": "region = 'eu'",
+                   "ts_early": "ts < TIMESTAMP '2024-01-02 00:00:00'",
+                   "id_7": "id = 7"}[key]
+            d = sorted(r[0] for r in con.execute(
+                "SELECT id FROM iceberg_scan(?) WHERE " + sql, [meta]).fetchall())
+            check(d == ids, "evo.%s/%s: DuckDB reads ids %s" % (name, key, d))
+    facts["files"] = _partition_check(name, t)
+    facts["manifest_specs"] = _summary_check(name, t)
+    return facts
+
+
 def main():
     warehouse = os.path.abspath(sys.argv[1])
     do_append = "--append-with-pyiceberg" in sys.argv
@@ -1469,6 +1684,26 @@ def main():
             except Exception as e:
                 failures.append("nest.%s: %s" % (name, e))
                 print("FAIL nest.%s: %s: %s" % (name, type(e).__name__, e))
+
+    evo = os.path.join(warehouse, "evo")
+    if os.path.isdir(evo):
+        for name in sorted(EVO_CASES):
+            table_dir = os.path.join(evo, name)
+            try:
+                with open(os.path.join(evo, name + ".plans.json")) as fh:
+                    plans = json.load(fh)
+                report.append(
+                    verify_evolved_table(name, table_dir, con, EVO_CASES[name], plans)
+                )
+                print("ok   evo.%s" % name)
+            except Failure as e:
+                failures.append(str(e))
+                print("FAIL evo.%s: %s" % (name, e))
+            except Exception as e:
+                failures.append("evo.%s: %s" % (name, e))
+                print("FAIL evo.%s: %s: %s" % (name, type(e).__name__, e))
+    else:
+        failures.append("evo: the spec-evolution tables were never written")
 
     if do_append and not failures:
         # PyIceberg must still be able to *write* to a table we deleted from.

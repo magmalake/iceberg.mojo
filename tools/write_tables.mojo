@@ -18,6 +18,14 @@ built the same way and then modified once:
 * `dyn_ident_v<n>` — a dynamic partition overwrite, which must replace the
   `eu` partition and leave the other four alone.
 
+Then eight tables in the `evo` namespace whose **partition spec changed**
+between appends (`identity(region)`, then `day(ts)` and `bucket[4](id)`):
+`spec_v<n>`, which goes on to a third spec; `mor_v<n>` and `cow_v<n>`, a
+delete with rows in files of both specs; `ovw_v2`, a filtered overwrite
+across both; and `exp_v2`, that delete followed by an expiry. Each comes
+with `<name>.plans.json`, the files this library plans for three filters,
+for PyIceberg to plan too.
+
 Everything here goes through the public API: `FilesystemCatalog.create_table`,
 `Table.new_append()`, `commit()`, `delete_where()`, `overwrite()`,
 `dynamic_partition_overwrite()`.
@@ -44,6 +52,7 @@ from iceberg.catalog.filesystem import FilesystemCatalog, Table
 from iceberg.io import FileIO, join_path
 from iceberg.schema import Schema
 from iceberg.transforms import PartitionField, PartitionSpec, parse_transform
+from iceberg.update_spec import UpdateSpec
 from iceberg.values import Datum
 
 
@@ -214,6 +223,7 @@ def main() raises:
     write_delete_tables(catalog, schema)
     write_expire_tables(catalog, schema, warehouse)
     write_nested_tables(catalog, warehouse)
+    write_evolved_tables(catalog, schema, warehouse)
 
 
 def seeded(
@@ -675,3 +685,140 @@ def write_nested_tables(catalog: FilesystemCatalog, warehouse: String) raises:
             String(total) + " rows",
             String(len(table.metadata.snapshots)) + " snapshots",
         )
+
+
+# ── partition spec evolution ────────────────────────────────────────────────
+def _evolve_spec(mut table: Table) raises:
+    """`region` removed; `day(ts)` and `bucket[4](id)` added."""
+    var u = UpdateSpec()
+    u.remove_field("region")
+    u.add_field("ts", "day")
+    u.add_field("id", "bucket[4]")
+    _ = table.update_spec(u)
+
+
+def _append(mut table: Table, schema: Schema, start: Int, n: Int) raises:
+    var batches = List[RecordBatch]()
+    batches.append(make_batch(schema, start, n))
+    _ = table.append(batches)
+
+
+def _plans(warehouse: String, name: String, table: Table) raises:
+    """The data files this library plans for three filters, which
+    `tools/verify_written.py` has PyIceberg plan as well."""
+    var keys: List[String] = [
+        String("region_eu"),
+        String("ts_early"),
+        String("id_7"),
+    ]
+    var filters: List[String] = [
+        String('["=","region","eu"]'),
+        String('["<","ts","2024-01-02T00:00:00"]'),
+        String('["=","id",7]'),
+    ]
+    var out = String("{")
+    for k in range(len(keys)):
+        var dsl = filters[k]
+        var tasks = table.scan().filter(dsl).plan_files()
+        if k > 0:
+            out += ","
+        out += '"' + keys[k] + '":['
+        for t in range(len(tasks)):
+            if t > 0:
+                out += ","
+            out += '"' + tasks[t].data_file.file_path + '"'
+        out += "]"
+    FileIO.local().write_text(
+        join_path(join_path(warehouse, "evo"), name + ".plans.json"), out + "}"
+    )
+    print(
+        "wrote evo." + name,
+        "v" + String(table.metadata.format_version),
+        String(table.scan().to_table().num_rows()) + " rows",
+        String(len(table.metadata.partition_specs)) + " specs",
+    )
+
+
+def write_evolved_tables(
+    catalog: FilesystemCatalog, schema: Schema, warehouse: String
+) raises:
+    for v in [2, 3]:
+        # Three specs: ids 0..5 by region, 6..11 by day and bucket, then
+        # identity(region) back (its old field id on v2+) and ts_day gone,
+        # for 12..17.
+        var name = "spec_v" + String(v)
+        var t = catalog.create_table(
+            String("evo"),
+            name,
+            schema,
+            spec_for(String("ident")),
+            Dict[String, String](),
+            v,
+        )
+        _append(t, schema, 0, 6)
+        _evolve_spec(t)
+        _append(t, schema, 6, 6)
+        var u = UpdateSpec()
+        u.add_field("region")
+        u.remove_field("ts_day")
+        _ = t.update_spec(u)
+        _append(t, schema, 12, 6)
+        _plans(warehouse, name, t)
+
+        # A merge-on-read and a copy-on-write delete of ids 5 (in spec 0's
+        # eu file, with id 0) and 8 (in a spec 1 file with 11 and 17).
+        for which in range(2):
+            var dname = ("mor_v" if which == 0 else "cow_v") + String(v)
+            var d = catalog.create_table(
+                String("evo"),
+                dname,
+                schema,
+                spec_for(String("ident")),
+                Dict[String, String](),
+                v,
+            )
+            _append(d, schema, 0, 6)
+            _evolve_spec(d)
+            _append(d, schema, 6, 12)
+            _ = d.delete_where(
+                '["in","id",[5,8]]',
+                "merge-on-read" if which == 0 else "copy-on-write",
+            )
+            d.refresh()
+            _plans(warehouse, dname, d)
+
+    # A filtered overwrite that takes rows from files of both specs.
+    var o = catalog.create_table(
+        String("evo"),
+        String("ovw_v2"),
+        schema,
+        spec_for(String("ident")),
+        Dict[String, String](),
+        2,
+    )
+    _append(o, schema, 0, 6)
+    _evolve_spec(o)
+    _append(o, schema, 6, 12)
+    var fresh = List[RecordBatch]()
+    fresh.append(make_batch(schema, 100, 3))
+    _ = o.overwrite(fresh, '["<","id",8]')
+    o.refresh()
+    _plans(warehouse, String("ovw_v2"), o)
+
+    # The merge-on-read delete, then an expiry of everything before it.
+    var e = catalog.create_table(
+        String("evo"),
+        String("exp_v2"),
+        schema,
+        spec_for(String("ident")),
+        Dict[String, String](),
+        2,
+    )
+    _append(e, schema, 0, 6)
+    _evolve_spec(e)
+    _append(e, schema, 6, 12)
+    _ = e.delete_where('["in","id",[5,8]]', "merge-on-read")
+    e.refresh()
+    _ = e.expire_snapshots(-1, 1, False)
+    e.refresh()
+    _plans(warehouse, String("exp_v2"), e)

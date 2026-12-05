@@ -77,6 +77,7 @@ from ..manifest import DataFile
 from ..schema import Schema
 from ..transforms import PartitionSpec
 from ..update_schema import UpdateSchema, prepare_schema_update
+from ..update_spec import UpdateSpec, prepare_spec_update
 from ..write import WriteOptions, write_data_files
 from .filesystem import Table, new_table_metadata, read_metadata_file
 from .rest import COMMIT_DELETE, COMMIT_DYNAMIC, COMMIT_OVERWRITE
@@ -681,6 +682,7 @@ struct SqlCatalog(Movable):
         name: String,
         data_files: List[DataFile],
         retries: Int = 4,
+        spec_id: Int = -1,
     ) raises -> Table:
         """Commit already-written data files as one append snapshot.
 
@@ -690,6 +692,12 @@ struct SqlCatalog(Movable):
         implementation here, and are nobody's to read.
         """
         var loaded = self.load_table(namespace, name)
+        # The spec the files are partitioned by: the default when they were
+        # handed over, unless the caller says which. A retry after a
+        # concurrent spec change keeps it.
+        var written_spec = (
+            spec_id if spec_id >= 0 else loaded.metadata.default_spec_id
+        )
         var attempt = 0
         while True:
             var result = prepare_append(
@@ -697,6 +705,7 @@ struct SqlCatalog(Movable):
                 loaded.metadata,
                 data_files.copy(),
                 Dict[String, String](),
+                written_spec,
             )
             var version = next_metadata_version(result.metadata)
             var new_path = join_path(
@@ -748,7 +757,9 @@ struct SqlCatalog(Movable):
             loaded.metadata.default_sort_order_id,
             options,
         )
-        return self.commit_append(namespace, name, files, retries)
+        return self.commit_append(
+            namespace, name, files, retries, loaded.metadata.default_spec_id
+        )
 
     def commit_change(
         mut self,
@@ -827,6 +838,57 @@ struct SqlCatalog(Movable):
         var attempt = 0
         while True:
             var c = prepare_schema_update(loaded.metadata, update)
+            if not c.changed:
+                return loaded^
+            var version = next_metadata_version(c.metadata)
+            var new_path = join_path(
+                dirname(loaded.metadata_location), metadata_file_name(version)
+            )
+            var forgotten = trim_metadata_log(c.metadata)
+            self.io.write_new(new_path, c.metadata.to_json().as_bytes())
+            if self._guarded_swap(
+                namespace, name, loaded.metadata_location, new_path
+            ):
+                if len(forgotten) > 0 and delete_after_commit(c.metadata):
+                    _ = delete_metadata_files(self.io, forgotten)
+                var out = loaded.copy()
+                out.metadata = c.metadata.copy()
+                out.metadata.metadata_file_location = new_path
+                out.metadata_location = new_path
+                return out^
+            try:
+                self.io.delete(new_path)
+            except:
+                pass
+            attempt += 1
+            if attempt > retries:
+                raise Error(
+                    "iceberg: commit failed — table has been updated by"
+                    " another process: "
+                    + namespace
+                    + "."
+                    + name
+                )
+            loaded = self.load_table(namespace, name)
+
+    def update_spec(
+        mut self,
+        namespace: String,
+        name: String,
+        update: UpdateSpec,
+        retries: Int = 4,
+    ) raises -> Table:
+        """Commit partition spec changes: a new metadata file and the
+        guarded swap.
+
+        A swap that finds the pointer moved reloads and applies the same
+        changes to the spec that is the default then. Changes that leave the
+        spec as it is commit nothing.
+        """
+        var loaded = self.load_table(namespace, name)
+        var attempt = 0
+        while True:
+            var c = prepare_spec_update(loaded.metadata, update)
             if not c.changed:
                 return loaded^
             var version = next_metadata_version(c.metadata)
