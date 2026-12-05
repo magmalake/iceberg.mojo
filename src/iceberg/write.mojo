@@ -767,6 +767,7 @@ def data_file_from_footer(
                     m.upper_bound = cut[0].copy()
                     m.has_upper = True
         metrics.append(m^)
+    _variant_metrics(meta, schema, sizes, metrics)
 
     return DataFile(
         CONTENT_DATA,
@@ -792,6 +793,73 @@ def data_file_from_footer(
         0,
         False,
     )
+
+
+def _variant_metrics(
+    meta: FileMetaData,
+    schema: Schema,
+    mut sizes: List[ColumnMetrics],
+    mut metrics: List[ColumnMetrics],
+) raises:
+    """Metrics for each variant column: the field id is on the Parquet group,
+    and its `metadata` and `value` leaves have none, so the leaf loop above
+    never sees them. The size is every leaf under the group; the value and
+    null counts are the `metadata` leaf's, which is null exactly where the
+    variant is — a variant null inside a present value is not a null value,
+    as the spec says. No bounds: the spec's variant bounds are per-path
+    objects, and nothing here writes them."""
+    var ps = build_schema(meta.schema)
+    for g in range(len(ps.nodes)):
+        ref group = ps.nodes[g]
+        var fid = Int(group.field_id)
+        if group.is_leaf or fid < 0 or not schema.has_field(fid):
+            continue
+        if not schema.store.is_variant(schema.find_field(fid).type):
+            continue
+        var size: Int64 = 0
+        var values: Int64 = 0
+        var nulls: Int64 = 0
+        var has_values = False
+        var has_nulls = False
+        for leaf in range(len(ps.leaves)):
+            var up = ps.leaves[leaf].node
+            while up >= 0 and up != g:
+                up = ps.nodes[up].parent
+            if up != g:
+                continue
+            var counts = (
+                ps.nodes[ps.leaves[leaf].node].parent == g
+                and ps.nodes[ps.leaves[leaf].node].name == "metadata"
+            )
+            for rg in range(len(meta.row_groups)):
+                ref chunk = meta.row_groups[rg].columns[leaf]
+                if not chunk.meta_data:
+                    continue
+                ref cm = chunk.meta_data.value()
+                size += cm.total_compressed_size
+                if not counts:
+                    continue
+                values += cm.num_values
+                has_values = True
+                if cm.statistics:
+                    var st = decode_stats(
+                        ps.leaves[leaf], cm.statistics.value()
+                    )
+                    if st.has_null_count:
+                        nulls += st.null_count
+                        has_nulls = True
+        var cs = ColumnMetrics.blank(fid)
+        cs.value_count = size
+        cs.has_value_count = True
+        sizes.append(cs^)
+        var m = ColumnMetrics.blank(fid)
+        if has_values:
+            m.value_count = values
+            m.has_value_count = True
+        if has_nulls:
+            m.null_value_count = nulls
+            m.has_null_value_count = True
+        metrics.append(m^)
 
 
 def _split_offsets(meta: FileMetaData) -> List[Int64]:

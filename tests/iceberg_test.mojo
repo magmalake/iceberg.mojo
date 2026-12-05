@@ -4976,6 +4976,579 @@ def test_nested_bucket_partition_on_a_struct_leaf() raises:
     assert_true(buckets > 1, "the rows land in more than one bucket")
 
 
+# ── variant (v3) ────────────────────────────────────────────────────────────
+from parquet.variant import Variant
+from parquet.variant_arrow import VariantColumnBuilder
+from iceberg.delete import (
+    plan_row_deletes,
+    write_equality_deletes,
+    write_position_deletes,
+)
+from iceberg.variant import check_variant_rules, variant_at, variant_json
+
+comptime VARIANT_SCHEMA = String(
+    '{"schema-id":0,"type":"struct","fields":['
+    '{"id":1,"name":"id","required":true,"type":"long"},'
+    '{"id":2,"name":"v","required":false,"type":"variant"},'
+    '{"id":3,"name":"s","required":false,"type":{"type":"struct","fields":['
+    '{"id":4,"name":"inner","required":false,"type":"variant"},'
+    '{"id":5,"name":"n","required":false,"type":"int"}]}},'
+    '{"id":6,"name":"l","required":false,"type":{"type":"list",'
+    '"element-id":7,"element-required":false,"element":"variant"}},'
+    '{"id":8,"name":"m","required":false,"type":{"type":"map",'
+    '"key-id":9,"key":"string","value-id":10,"value-required":false,'
+    '"value":"variant"}}]}'
+)
+
+
+def _variant_value(i: Int) -> String:
+    """Row `i`'s top-level variant: objects, arrays, scalars, a variant
+    null, and (every fifth row) a null cell."""
+    var k = i % 5
+    if k == 0:
+        return '{"a": ' + String(i) + ', "tags": ["x", "y"], "ok": true}'
+    if k == 1:
+        return "[1, 2.5, " + String(i) + ', "s", null]'
+    if k == 2:
+        return '"text ' + String(i) + '"'
+    if k == 3:
+        return String(i * 1000000000)
+    return String("null")
+
+
+def variant_batch(schema: Schema, start: Int, n: Int) raises -> RecordBatch:
+    var ids = ColumnBuilder.of(schema, 1)
+    var v = NestedBuilder.of(schema, 2)
+    var s = NestedBuilder.of(schema, 3)
+    var l = NestedBuilder.of(schema, 6)
+    var m = NestedBuilder.of(schema, 8)
+    for k in range(n):
+        var i = start + k
+        ids.add(Datum.long_(Int64(i)))
+        v.add(_variant_value(i))
+        s.add('{"inner": {"deep": [' + String(i) + ', null]}, "n": 7}')
+        if i % 3 == 0:
+            l.add_null()
+        else:
+            l.add('[{"x": 1}, null, "two"]')
+        m.add('{"k": {"q": ' + String(i) + "}}")
+    return batch_of_columns(
+        [ids.build_tree(), v.build(), s.build(), l.build(), m.build()]
+    )
+
+
+def variant_table(scenario: String) raises -> Table:
+    var catalog = fresh_catalog(scenario)
+    var schema = Schema.parse(VARIANT_SCHEMA)
+    var table = catalog.create_table(
+        String("db"),
+        String("t"),
+        schema,
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        3,
+    )
+    for b in range(2):
+        var batches = List[RecordBatch]()
+        batches.append(variant_batch(schema, b * 5, 5))
+        var tx = table.new_append()
+        tx.add_batches(batches)
+        _ = tx.commit()
+        table.refresh()
+    return table^
+
+
+def variant_cells(
+    table: Table, filter: String = '["true"]'
+) raises -> Dict[Int64, String]:
+    var rows = table.scan().filter(filter).to_table()
+    var out = Dict[Int64, String]()
+    for r in range(rows.num_rows()):
+        var line = String("")
+        for c in range(1, rows.num_columns()):
+            if c > 1:
+                line += "|"
+            line += rows.cell(r, c)
+        out[rows.value(r, 0).i] = line^
+    return out^
+
+
+def _want_variant_row(i: Int) -> String:
+    var k = i % 5
+    var v: String
+    if k == 0:
+        v = '{"a":' + String(i) + ',"ok":true,"tags":["x","y"]}'
+    elif k == 1:
+        v = "[1,2.5," + String(i) + ',"s",null]'
+    elif k == 2:
+        v = '"text ' + String(i) + '"'
+    elif k == 3:
+        v = String(i * 1000000000)
+    else:
+        v = "null"
+    var l = String("null") if i % 3 == 0 else '[{"x":1},null,"two"]'
+    return (
+        v
+        + '|{"inner":{"deep":['
+        + String(i)
+        + ',null]},"n":7}|'
+        + l
+        + '|{"keys":["k"],"values":[{"q":'
+        + String(i)
+        + "}]}"
+    )
+
+
+def test_variant_schema_rules() raises:
+    """v3 only; never an identifier field, a partition source or a sort
+    source; no promotion to or from it; a map key or value, a list element
+    and a struct field are all allowed."""
+    var schema = Schema.parse(VARIANT_SCHEMA)
+    assert_equal(Schema.parse(schema.to_json()).to_json(), schema.to_json())
+    assert_true(schema.store.is_variant(schema.find_field(2).type))
+    assert_false(schema.store.is_variant(schema.find_field(1).type))
+    var catalog = fresh_catalog(String("variant_rules"))
+    with assert_raises(contains="variant is not supported until format"):
+        _ = catalog.create_table(
+            String("db"),
+            String("v2"),
+            schema,
+            PartitionSpec.unpartitioned(),
+            Dict[String, String](),
+            2,
+        )
+    # A variant map key: the spec lets a key be any type.
+    var keyed = Schema.parse(
+        '{"schema-id":0,"type":"struct","fields":[{"id":1,"name":"m",'
+        '"required":false,"type":{"type":"map","key-id":2,"key":"variant",'
+        '"value-id":3,"value-required":false,"value":"int"}}]}'
+    )
+    check_variant_rules(keyed, 3, PartitionSpec.unpartitioned(), [])
+    with assert_raises(contains="identifier field"):
+        var ident = Schema.parse(
+            '{"schema-id":0,"type":"struct","identifier-field-ids":[1],'
+            '"fields":[{"id":1,"name":"v","required":true,"type":"variant"}]}'
+        )
+        check_variant_rules(ident, 3, PartitionSpec.unpartitioned(), [])
+    with assert_raises(contains="cannot partition by 'v'"):
+        _ = catalog.create_table(
+            String("db"),
+            String("by_v"),
+            schema,
+            PartitionSpec(
+                0,
+                [
+                    PartitionField.single(
+                        2, 1000, String("v"), parse_transform("void")
+                    )
+                ],
+            ),
+            Dict[String, String](),
+            3,
+        )
+    with assert_raises(contains="cannot sort by 's.inner'"):
+        check_variant_rules(
+            schema,
+            3,
+            PartitionSpec.unpartitioned(),
+            [
+                SortOrder(
+                    1,
+                    [
+                        SortField(
+                            4,
+                            [4],
+                            parse_transform("identity"),
+                            SORT_ASC,
+                            NULLS_FIRST,
+                        )
+                    ],
+                )
+            ],
+        )
+
+    var table = catalog.create_table(
+        String("db"),
+        String("v3"),
+        schema,
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        3,
+    )
+    var spec = UpdateSpec()
+    spec.add_field("v", "identity")
+    with assert_raises(contains="is not a primitive"):
+        _ = table.update_spec(spec)
+    var spec2 = UpdateSpec()
+    spec2.add_field("s.inner", "void")
+    with assert_raises(contains="is not a primitive"):
+        _ = table.update_spec(spec2)
+    var to_string = UpdateSchema()
+    to_string.update_column_type("v", "string")
+    with assert_raises():
+        _ = table.update_schema(to_string)
+    var to_variant = UpdateSchema()
+    to_variant.update_column_type("id", "variant")
+    with assert_raises():
+        _ = table.update_schema(to_variant)
+    # Adding a variant column is a v3 change only.
+    var v2 = catalog.create_table(
+        String("db"),
+        String("plain_v2"),
+        Schema.parse(WRITE_SCHEMA),
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        2,
+    )
+    var add = UpdateSchema()
+    add.add_column("doc", "variant")
+    with assert_raises(contains="variant is not supported until format"):
+        _ = v2.update_schema(add)
+    # A builder for flat columns says where a variant goes instead.
+    with assert_raises(contains="build it with NestedBuilder"):
+        _ = ColumnBuilder.of(schema, 2)
+
+
+def test_variant_predicates_are_refused() raises:
+    """No predicate binds to a variant, at the top or inside a struct."""
+    var table = variant_table(String("variant_pred"))
+    with assert_raises(contains="cannot filter on the variant column 'v'"):
+        _ = table.scan().filter('["not-null","v"]').to_table()
+    with assert_raises(contains="variant column 's.inner'"):
+        _ = table.scan().filter('["=","s.inner",1]').to_table()
+    with assert_raises(contains="variant"):
+        _ = table.delete_where('["is-null","v"]')
+
+
+def test_variant_append_and_scan_round_trip() raises:
+    """Variant values at the top, in a struct, a list and a map, written and
+    read back here: JSON in, the same JSON out, with null cells and variant
+    nulls distinct where the encoding makes them so."""
+    var table = variant_table(String("variant_append"))
+    var cells = variant_cells(table)
+    assert_equal(len(cells), 10)
+    for i in range(10):
+        assert_equal(cells[Int64(i)], _want_variant_row(i), "row " + String(i))
+    # A row filter on another column, and a projection.
+    var some = variant_cells(table, '[">","id",6]')
+    assert_equal(len(some), 3)
+    assert_equal(some[Int64(8)], _want_variant_row(8))
+    var only = table.scan().select(["v", "id"]).to_table()
+    assert_equal(only.num_columns(), 2)
+    # Files come back in either order: row 0 is id 0 or id 5.
+    assert_equal(
+        only.cell(0, 0),
+        '{"a":' + only.cell(0, 1) + ',"ok":true,"tags":["x","y"]}',
+    )
+    # Arrow side: the struct carries the extension; the cell decodes.
+    var batch = table.scan().select(["id", "v"]).to_table().take_batch()
+    assert_equal(
+        batch.arena.nodes[batch.roots[1]].type.extension,
+        String("arrow.parquet.variant"),
+    )
+    var pair = variant_at(batch, 1, 0).value().copy()
+    var v = Variant(Span(pair[0]), Span(pair[1]))
+    assert_equal(v.get("tags[1]").value().as_string(), "y")
+    assert_equal(variant_json(batch, 1, 4), "null")
+    assert_false(variant_at(batch, 1, 4))
+    # Metrics: counts, no bounds; a variant null is not a null value.
+    var tasks = table.scan().plan_files()
+    assert_equal(len(tasks), 2)
+    ref df = tasks[0].data_file
+    var found = False
+    for k in range(len(df.metrics)):
+        ref m = df.metrics[k]
+        if m.field_id != 2:
+            continue
+        found = True
+        assert_true(m.has_value_count)
+        assert_equal(m.value_count, 5)
+        assert_true(m.has_null_value_count)
+        assert_equal(m.null_value_count, 1)
+        assert_false(m.has_lower)
+        assert_false(m.has_upper)
+    assert_true(found, "metrics for the variant column")
+    var sized = False
+    for k in range(len(df.column_sizes)):
+        if df.column_sizes[k].field_id == 2:
+            sized = df.column_sizes[k].value_count > 0
+    assert_true(sized, "a column size for the variant column")
+    # The CLI's JSON and CSV: a variant is its JSON value.
+    var rows = table.scan().filter('["=","id",1]').select(["v"]).to_table()
+    assert_equal(rows.to_json(), '[{"v":[1,2.5,1,"s",null]}]')
+    assert_equal(rows.to_csv(), 'v\n"[1,2.5,1,""s"",null]"\n')
+
+
+def test_variant_column_builder_batches_append() raises:
+    """parquet.mojo's own `VariantColumnBuilder` output appends as it is:
+    aligned by name, given the table's field id."""
+    var catalog = fresh_catalog(String("variant_builder"))
+    var schema = Schema.parse(
+        '{"schema-id":0,"type":"struct","fields":['
+        '{"id":1,"name":"id","required":true,"type":"long"},'
+        '{"id":2,"name":"v","required":false,"type":"variant"}]}'
+    )
+    var table = catalog.create_table(
+        String("db"),
+        String("t"),
+        schema,
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        3,
+    )
+    var ids = ColumnBuilder.of(schema, 1)
+    var vb = VariantColumnBuilder()
+    ids.add(Datum.long_(1))
+    vb.append_json('{"b": [true, 1e3]}')
+    ids.add(Datum.long_(2))
+    vb.append_null()
+    var batch = RecordBatch()
+    batch.num_rows = 2
+    batch.roots.append(batch.arena.add(ids.build()))
+    batch.roots.append(vb^.finish(batch.arena, "v"))
+    var batches = List[RecordBatch]()
+    batches.append(batch^)
+    var tx = table.new_append()
+    tx.add_batches(batches)
+    _ = tx.commit()
+    table.refresh()
+    var cells = variant_cells(table)
+    assert_equal(cells[Int64(1)], '{"b":[true,1000.0]}')
+    assert_equal(cells[Int64(2)], "null")
+
+
+def test_variant_deletes_and_overwrite() raises:
+    """Deletes by another column — a deletion vector, a copy-on-write
+    rewrite, a position delete file and an equality delete — and a filtered
+    overwrite, all keep the surviving variants intact."""
+    var mor = variant_table(String("variant_mor"))
+    assert_equal(mor.delete_where('["<","id",2]', MODE_MERGE_ON_READ), 2)
+    mor.refresh()
+    assert_true(delete_files_of(mor)[0].is_deletion_vector())
+    var after = variant_cells(mor)
+    assert_equal(len(after), 8)
+    for i in range(2, 10):
+        assert_equal(after[Int64(i)], _want_variant_row(i))
+
+    var cow = variant_table(String("variant_cow"))
+    assert_equal(cow.delete_where('["in","id",[0,6]]', MODE_COPY_ON_WRITE), 2)
+    cow.refresh()
+    assert_equal(len(delete_files_of(cow)), 0)
+    var cow_cells = variant_cells(cow)
+    assert_equal(len(cow_cells), 8)
+    for i in [1, 2, 3, 4, 5, 7, 8, 9]:
+        assert_equal(cow_cells[Int64(i)], _want_variant_row(i))
+
+    # A v3 reader still applies position delete files and equality deletes
+    # another writer left; this one writes them only on v2, so they are
+    # committed here by hand.
+    var pos = variant_table(String("variant_pos"))
+    var plans = plan_row_deletes(pos.scan(), '["=","id",3]')
+    var changes = FileChanges()
+    changes.added_deletes = write_position_deletes(
+        pos.io,
+        pos.metadata.location,
+        plans,
+        pos.metadata.spec(),
+        WriteOptions(),
+    )
+    var eq_ids = ColumnBuilder.of(Schema.parse(VARIANT_SCHEMA), 1)
+    eq_ids.add(Datum.long_(7))
+    changes.added_deletes.append(
+        write_equality_deletes(
+            pos.io,
+            pos.metadata.location,
+            batch_of([eq_ids^]),
+            pos.metadata.schema(),
+            [1],
+            WriteOptions(),
+        )
+    )
+    pos.commit(
+        prepare_commit(
+            pos.io,
+            pos.metadata,
+            OP_DELETE,
+            changes^,
+            Dict[String, String](),
+        )
+    )
+    pos.refresh()
+    var pos_cells = variant_cells(pos)
+    assert_equal(len(pos_cells), 8)
+    assert_false(Int64(3) in pos_cells)
+    assert_false(Int64(7) in pos_cells)
+    assert_equal(pos_cells[Int64(5)], _want_variant_row(5))
+
+    var ovw = variant_table(String("variant_ovw"))
+    var fresh = List[RecordBatch]()
+    fresh.append(variant_batch(Schema.parse(VARIANT_SCHEMA), 100, 2))
+    _ = ovw.overwrite(fresh, '[">=","id",5]')
+    ovw.refresh()
+    var ovw_cells = variant_cells(ovw)
+    assert_equal(len(ovw_cells), 7)
+    assert_equal(ovw_cells[Int64(100)], _want_variant_row(100))
+    assert_equal(ovw_cells[Int64(4)], _want_variant_row(4))
+    # An equality delete cannot match on a variant.
+    var eq = variant_table(String("variant_eq"))
+    var bad = FileChanges()
+    var vb = NestedBuilder.of(Schema.parse(VARIANT_SCHEMA), 2)
+    vb.add("1")
+    bad.added_deletes.append(
+        write_equality_deletes(
+            eq.io,
+            eq.metadata.location,
+            batch_of_columns([vb.build()]),
+            eq.metadata.schema(),
+            [2],
+            WriteOptions(),
+        )
+    )
+    eq.commit(
+        prepare_commit(
+            eq.io, eq.metadata, OP_DELETE, bad^, Dict[String, String]()
+        )
+    )
+    eq.refresh()
+    with assert_raises(contains="variant field 'v'"):
+        _ = eq.scan().to_table()
+
+
+def test_variant_column_added_later_reads_null() raises:
+    """A variant column added by schema evolution is null in every file
+    written before it."""
+    var catalog = fresh_catalog(String("variant_evolve"))
+    var table = catalog.create_table(
+        String("db"),
+        String("t"),
+        Schema.parse(WRITE_SCHEMA),
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        3,
+    )
+    var first = List[RecordBatch]()
+    first.append(write_batch(table.metadata.schema(), 0, 3))
+    _ = table.overwrite(first)
+    table.refresh()
+    var add = UpdateSchema()
+    add.add_column("doc", "variant")
+    var schema = table.update_schema(add)
+    var ids = ColumnBuilder.of(schema, 1)
+    var region = ColumnBuilder.of(schema, 2)
+    var doc = NestedBuilder.of(schema, schema.find_by_name("doc").id)
+    ids.add(Datum.long_(10))
+    region.add(Datum.string_("eu"))
+    doc.add('{"later": true}')
+    var tx = table.new_append()
+    var second = List[RecordBatch]()
+    second.append(
+        batch_of_columns([ids.build_tree(), region.build_tree(), doc.build()])
+    )
+    tx.add_batches(second)
+    _ = tx.commit()
+    table.refresh()
+    var rows = table.scan().select(["id", "doc"]).to_table()
+    var seen = Dict[Int64, String]()
+    for r in range(rows.num_rows()):
+        seen[rows.value(r, 0).i] = rows.cell(r, 1)
+    assert_equal(len(seen), 4)
+    assert_equal(seen[Int64(0)], "null")
+    assert_equal(seen[Int64(2)], "null")
+    assert_equal(seen[Int64(10)], '{"later":true}')
+
+
+def test_variant_reads_shredded_iceberg_files() raises:
+    """Parquet files Iceberg's own writer shredded (apache/parquet-testing
+    cases 045 and 134), registered into a v3 table beside a file written
+    here: every row reads back as DuckDB 1.5.5 reads the same files."""
+    var catalog = fresh_catalog(String("variant_shredded"))
+    var schema = Schema.parse(
+        '{"schema-id":0,"type":"struct","fields":['
+        '{"id":1,"name":"id","required":true,"type":"int"},'
+        '{"id":2,"name":"var","required":false,"type":"variant"}]}'
+    )
+    var table = catalog.create_table(
+        String("db"),
+        String("t"),
+        schema,
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        3,
+    )
+    var local = FileIO.local()
+    var files = List[DataFile]()
+    for name in ["case-045.parquet", "case-134.parquet"]:
+        var data = local.read_all(FIXTURES + "/variant/" + name)
+        var path = join_path(join_path(table.metadata.location, "data"), name)
+        table.io.write_all(path, Span(data))
+        files.append(
+            data_file_from_parquet(
+                data,
+                path,
+                schema,
+                PartitionSpec.unpartitioned(),
+                List[Datum](),
+                0,
+                WriteOptions(),
+            )
+        )
+    # The variant's counts come from the group; a shredded file has no
+    # bounds on it either.
+    for k in range(len(files[0].metrics)):
+        if files[0].metrics[k].field_id == 2:
+            assert_equal(files[0].metrics[k].value_count, 4)
+            assert_equal(files[0].metrics[k].null_value_count, 0)
+            assert_false(files[0].metrics[k].has_lower)
+    table.commit(
+        prepare_append(table.io, table.metadata, files^, Dict[String, String]())
+    )
+    table.refresh()
+    var ids = ColumnBuilder.of(schema, 1)
+    var v = NestedBuilder.of(schema, 2)
+    ids.add(Datum.int_(9))
+    v.add('{"mine": [1]}')
+    var tx = table.new_append()
+    var mine = List[RecordBatch]()
+    mine.append(batch_of_columns([ids.build_tree(), v.build()]))
+    tx.add_batches(mine)
+    _ = tx.commit()
+    table.refresh()
+    var rows = table.scan().to_table()
+    var cells = List[String]()
+    for r in range(rows.num_rows()):
+        cells.append(rows.cell(r, 0) + "=" + rows.cell(r, 1))
+    # DuckDB 1.5.5: `SELECT id, var::JSON FROM 'case-045.parquet'` and 134.
+    for want in [
+        String('0=["comedy","drama"]'),
+        String("1=34"),
+        String('2={"a":null,"d":"iceberg"}'),
+        String('3=["action","horror"]'),
+        String('1={"a":null,"b":"iceberg","d":"2024-01-30"}'),
+        String('9={"mine":[1]}'),
+    ]:
+        assert_true(want in cells, "missing " + want)
+    assert_equal(len(cells), 6)
+    # A filter on the other column still reaches the shredded rows.
+    var two = table.scan().filter('["=","id",2]').to_table()
+    assert_equal(two.num_rows(), 1)
+    assert_equal(two.cell(0, 1), '{"a":null,"d":"iceberg"}')
+
+
+def test_variant_in_inspect_rendering() raises:
+    """The Arrow spelling and cell rendering `iceberg-mojo inspect` uses."""
+    var table = variant_table(String("variant_inspect"))
+    var batch = table.scan().select(["v"]).to_table().take_batch()
+    assert_equal(
+        arrow_type_name(batch.arena, batch.roots[0]),
+        "extension<arrow.parquet.variant>",
+    )
+    var cells = List[String]()
+    for r in range(batch.num_rows):
+        cells.append(arrow_cell_json(batch.arena, batch.roots[0], r))
+    assert_true(String('"text 2"') in cells)
+    assert_true(String("null") in cells)
+
+
 def test_create_table_writes_a_v2_metadata_file() raises:
     var catalog = fresh_catalog(String("create"))
     var schema = Schema.parse(WRITE_SCHEMA)

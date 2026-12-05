@@ -73,6 +73,7 @@ from arrow_mlake.arrow import (
     load_i64,
 )
 from arrow_mlake.batch import RecordBatch
+from parquet.variant import VARIANT_EXTENSION
 
 from .batch import finish_tree
 from .io import FileIO
@@ -90,6 +91,7 @@ from .metadata import MAIN_BRANCH, TableMetadata
 from .transforms import PartitionField, PartitionSpec
 from .types import P_BINARY, P_FIXED
 from .values import Datum, datum_from_bytes_prim
+from .variant import variant_cell_json
 from .write import human_partition_value
 
 comptime METADATA_TABLES = String(
@@ -974,6 +976,8 @@ def arrow_type_name(arena: ArrayArena, n: Int) -> String:
             + _field_name(arena, a.children[0])
             + ">"
         )
+    if id == AT_STRUCT and a.type.extension == VARIANT_EXTENSION:
+        return "extension<" + a.type.extension + ">"
     if id == AT_STRUCT:
         var s = String("struct<")
         for k in range(len(a.children)):
@@ -1078,6 +1082,8 @@ def arrow_cell_json(arena: ArrayArena, n: Int, row: Int) raises -> String:
         return '"' + _hex(vals[lo:hi]) + '"'
     if id == AT_DICTIONARY:
         return arrow_cell_json(arena, a.children[0], Int(load_i32(vals, row)))
+    if id == AT_STRUCT and a.type.extension == VARIANT_EXTENSION:
+        return variant_cell_json(arena, n, row)
     if id == AT_STRUCT:
         var s = String("{")
         for k in range(len(a.children)):

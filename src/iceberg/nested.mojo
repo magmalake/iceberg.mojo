@@ -51,6 +51,7 @@ from .kernels import (
 )
 from .types import (
     NestedField,
+    P_VARIANT,
     TK_LIST,
     TK_MAP,
     TK_PRIMITIVE,
@@ -59,6 +60,14 @@ from .types import (
     TypeStore,
 )
 from .values import Datum, datum_from_json_prim
+from .variant import (
+    cast_variant,
+    empty_variant,
+    null_variant,
+    variant_arrow_type,
+    variant_cell_json,
+    variant_matches,
+)
 
 
 comptime ELEMENT_NAME = String("element")
@@ -88,9 +97,13 @@ struct ColumnType(Copyable, Movable):
         return Self(TypeStore(), -1)
 
     def is_nested(self) -> Bool:
+        """A tree rather than one flat array: a struct, list or map, and a
+        `variant`, which Arrow carries as a struct."""
         if self.type < 0:
             return False
-        return self.store.nodes[self.type].kind != TK_PRIMITIVE
+        return self.store.nodes[
+            self.type
+        ].kind != TK_PRIMITIVE or self.store.is_variant(self.type)
 
 
 struct ColumnTree(Copyable, Defaultable, Movable):
@@ -216,6 +229,8 @@ def arrow_type_of(store: TypeStore, i: Int) raises -> ArrowType:
         return ArrowType(AT_LIST)
     if n.kind == TK_MAP:
         return ArrowType(AT_MAP)
+    if store.is_variant(i):
+        return variant_arrow_type()
     return arrow_type_for(n.prim, n.precision, n.scale, n.length)
 
 
@@ -229,6 +244,8 @@ def empty_tree(
     nullable: Bool,
 ) raises -> Int:
     """A zero-row array of the Iceberg type at `ti`."""
+    if store.is_variant(ti):
+        return empty_variant(dst, name, field_id, nullable)
     ref t = store.nodes[ti]
     if t.kind == TK_PRIMITIVE:
         var a = empty_array(name, field_id, arrow_type_of(store, ti))
@@ -296,6 +313,8 @@ def null_tree(
     `n` (null) children so its columns line up, a null list carries `n + 1`
     equal offsets over an empty element array.
     """
+    if store.is_variant(ti):
+        return null_variant(dst, name, field_id, nullable, n)
     ref t = store.nodes[ti]
     if t.kind == TK_PRIMITIVE:
         var a = constant_array(
@@ -437,6 +456,8 @@ def cast_tree(
     ref t = store.nodes[ti]
     ref s = src.nodes[node]
     if t.kind == TK_PRIMITIVE:
+        if t.prim == P_VARIANT:
+            return cast_variant(src, node, name, field_id, nullable, dst)
         if is_nested_arrow(s.type):
             raise Error(
                 "iceberg: column '"
@@ -582,6 +603,8 @@ def tree_matches(
     ref s = src.nodes[node]
     if s.name != name or s.field_id != Int32(field_id):
         return False
+    if store.is_variant(ti):
+        return variant_matches(src, node, name, field_id, nullable)
     if t.kind == TK_PRIMITIVE:
         # `cast_array` keeps a primitive's nullability and retags it with the
         # table's type, so the type is all that has to agree.
@@ -885,6 +908,8 @@ def cell_json(
     ref t = store.nodes[ti]
     if not a.is_valid(row):
         return String("null")
+    if store.is_variant(ti):
+        return variant_cell_json(arena, node, row)
     if t.kind == TK_PRIMITIVE:
         return extract_datum(
             a, row, t.prim, t.precision, t.scale, t.length
@@ -932,7 +957,7 @@ def cell_datum(
     and the JSON text of `cell_json` when it is nested — `Datum` is a *tagged
     scalar*, so a struct, a list or a map arrives as its canonical JSON."""
     ref t = store.nodes[ti]
-    if t.kind == TK_PRIMITIVE:
+    if t.kind == TK_PRIMITIVE and t.prim != P_VARIANT:
         return extract_datum(
             arena.nodes[node], row, t.prim, t.precision, t.scale, t.length
         )

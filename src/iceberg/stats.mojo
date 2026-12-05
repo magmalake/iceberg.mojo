@@ -52,14 +52,18 @@ def stats_field_ids(schema: Schema, columns: List[String]) raises -> List[Int]:
     if len(columns) == 0:
         var top = schema.columns()
         for k in range(len(top)):
-            if schema.store.is_primitive(top[k].type):
+            if schema.store.is_primitive(
+                top[k].type
+            ) and not schema.store.is_variant(top[k].type):
                 ids.append(top[k].id)
         if len(ids) == 0:
             raise Error("iceberg: no primitive columns to compute stats on")
         return ids^
     for k in range(len(columns)):
         var f = schema.find_by_name(columns[k])
-        if not schema.store.is_primitive(f.type):
+        if not schema.store.is_primitive(f.type) or schema.store.is_variant(
+            f.type
+        ):
             raise Error(
                 "iceberg: cannot compute stats on non-primitive column '"
                 + columns[k]

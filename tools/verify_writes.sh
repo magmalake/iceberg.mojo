@@ -11,7 +11,9 @@
 # Arrow C Data Interface. Finally let PyIceberg *append* to four of them, two
 # of which this library has deleted from, and read the results back here; and
 # let PyIceberg make a tag and branches on a refs table, which the CLI built
-# here must list and read as PyIceberg does.
+# here must list and read as PyIceberg does. Three v3 tables with variant
+# columns go to DuckDB alone (PyIceberg 0.11.1 has no variant type), and a
+# variant table DuckDB writes is read back here: tools/verify_variant.py.
 #
 # The venv is the same one `pixi run bench` builds; `uv` creates it if it is
 # not there. Nothing is checked in: the tables live under build/.
@@ -44,6 +46,10 @@ mojo build src/main.mojo $ICEBERG_INCLUDES -o build/iceberg-mojo
 
 echo "== verifying with PyIceberg and DuckDB"
 "$VENV/bin/python" tools/verify_written.py "$WAREHOUSE" --append-with-pyiceberg \
+    --mojo-cli build/iceberg-mojo
+
+echo "== variant: ours read by DuckDB, DuckDB's read here"
+"$VENV/bin/python" tools/verify_variant.py "$WAREHOUSE" \
     --mojo-cli build/iceberg-mojo
 
 echo "== reading the PyIceberg-appended tables back with iceberg-mojo"
