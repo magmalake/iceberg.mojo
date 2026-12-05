@@ -111,6 +111,19 @@ def is_local_location(location: String) -> Bool:
     return location.startswith(FILE_SCHEME)
 
 
+def _listed_spelling(location: String) -> String:
+    """`location` with its scheme spelled the way a listing spells it back:
+    `s3a://` and `s3n://` as `s3://`, `gcs://` as `gs://`. A store lists its
+    keys under one scheme whichever equivalent one it was asked with, so a
+    key is compared with the prefix it was listed under only after both have
+    been through this (#135)."""
+    if location.startswith("s3a://") or location.startswith("s3n://"):
+        return "s3://" + substr(location, 6, location.byte_length())
+    if location.startswith("gcs://"):
+        return "gs://" + substr(location, 6, location.byte_length())
+    return location
+
+
 struct FileIO(Copyable, Movable):
     """Resolves Iceberg locations to bytes.
 
@@ -340,7 +353,9 @@ struct FileIO(Copyable, Movable):
             prefix = substr(prefix, 0, prefix.byte_length() - 1)
         self._counts[].lists += 1
         var entries = self.resolver.list(self.absolute(prefix) + "/")
-        var resolved = self.resolver.resolve(self.absolute(prefix))
+        var resolved = _listed_spelling(
+            self.resolver.resolve(self.absolute(prefix))
+        )
         while resolved.endswith("/"):
             resolved = substr(resolved, 0, resolved.byte_length() - 1)
         var cut = resolved.byte_length() + 1
@@ -350,6 +365,8 @@ struct FileIO(Copyable, Movable):
             # same footing as the resolved prefix.
             if is_local_location(e):
                 e = strip_scheme(e)
+            else:
+                e = _listed_spelling(e)
             if not e.startswith(resolved) or e.byte_length() <= cut:
                 continue
             var rest = substr(e, cut, e.byte_length())
@@ -387,9 +404,10 @@ struct FileIO(Copyable, Movable):
                     out.append(names[k])
             return out^
         var entries = self.resolver.list(self.absolute(dir) + "/" + name_prefix)
+        resolved = _listed_spelling(resolved)
         var cut = resolved.byte_length() + 1
         for k in range(len(entries)):
-            ref e = entries[k]
+            var e = _listed_spelling(entries[k])
             if not e.startswith(resolved) or e.byte_length() <= cut:
                 continue
             var rest = substr(e, cut, e.byte_length())

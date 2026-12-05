@@ -6465,6 +6465,70 @@ def test_s3_write_round_trips() raises:
         assert_equal(eu.value(r, 1).s, "eu")
 
 
+def _s3_hadoop_scheme_round_trip(scheme: String) raises:
+    """Create, append twice, reload and scan a table whose warehouse is
+    spelled `<scheme>://` (`s3a`, `s3n`). The store lists its keys back as
+    `s3://`, which must not keep the catalog from finding its own metadata;
+    the locations it writes keep the warehouse's spelling (#135)."""
+    var prefix = getenv("ICEBERG_TEST_S3_PREFIX", "")
+    if prefix == "":
+        print("SKIP test_s3_" + scheme + "_round_trips: no MinIO")
+        return
+    assert_true(prefix.startswith("s3://"))
+    var warehouse = (
+        prefix.replace("s3://", scheme + "://")
+        + scheme
+        + "-"
+        + String(now_ms())
+    )
+    var catalog = FilesystemCatalog(warehouse, _orph_s3_io())
+    var schema = Schema.parse(WRITE_SCHEMA)
+    var table = catalog.create_table(
+        String("db"), String("t"), schema, PartitionSpec.unpartitioned()
+    )
+    assert_true(
+        table.metadata.location.startswith(scheme + "://"),
+        table.metadata.location,
+    )
+    for b in range(2):
+        var tx = table.new_append()
+        tx.add_batches([write_batch(schema, b * 6, 6)])
+        assert_equal(tx.commit(), 6)
+        table.refresh()
+    assert_equal(len(table.metadata.snapshots), 2)
+
+    var back = catalog.load_table(String("db"), String("t"))
+    assert_equal(back.metadata_location, table.metadata_location)
+    assert_true(back.metadata_location.startswith(scheme + "://"))
+    assert_equal(len(back.metadata.snapshots), 2)
+    var rows = back.scan().to_table()
+    assert_equal(rows.num_rows(), 12)
+    for r in range(rows.num_rows()):
+        var id = Int(rows.value(r, 0).i)
+        assert_equal(rows.value(r, 1).s, write_region(id))
+    var tasks = back.scan().plan_files()
+    for k in range(len(tasks)):
+        assert_true(
+            tasks[k].data_file.file_path.startswith(scheme + "://"),
+            tasks[k].data_file.file_path,
+        )
+    assert_true(catalog.table_exists(String("db"), String("t")))
+    var tables = catalog.list_tables(String("db"))
+    assert_equal(len(tables), 1)
+    assert_equal(tables[0], "t")
+    var namespaces = catalog.list_namespaces()
+    assert_equal(len(namespaces), 1)
+    assert_equal(namespaces[0], "db")
+
+
+def test_s3_s3a_round_trips() raises:
+    _s3_hadoop_scheme_round_trip(String("s3a"))
+
+
+def test_s3_s3n_round_trips() raises:
+    _s3_hadoop_scheme_round_trip(String("s3n"))
+
+
 def test_rest_commit_rejects_a_stale_requirement() raises:
     if getenv("ICEBERG_TEST_REST", "") == "":
         print("  (skipped: no ICEBERG_TEST_REST)")
@@ -13663,9 +13727,7 @@ def _orph_s3_io() -> FileIO:
 def test_s3_orphans_metadata_in_s3a_listing_in_s3() raises:
     """The table's metadata says `s3a://`; the listing answers `s3://`.
 
-    The filesystem catalog cannot itself commit under `s3a://` (its prefix
-    listing compares the `s3://` keys it gets back against the `s3a://`
-    directory), so the table is written under `s3://` and then given a new
+    The table is written under `s3://` and then given a new
     metadata file that spells every location in it — the table location,
     manifest lists, metadata log — `s3a://`, as an older Hadoop writer
     would. The manifests inside still say `s3://`, so both spellings are in
