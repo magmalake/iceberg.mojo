@@ -156,6 +156,7 @@ from iceberg.puffin import (
     PuffinWriter,
     deleted_positions,
     read_deletion_vector,
+    read_theta_sketch,
 )
 from iceberg.read import (
     NameMapping,
@@ -169,6 +170,19 @@ from iceberg.read import (
 )
 from iceberg.scan import FileScanTask, TableScan
 from iceberg.schema import Schema
+from iceberg.stats import (
+    column_ndv,
+    read_column_sketch,
+    set_statistics_body,
+    with_statistics,
+    write_table_stats,
+)
+from iceberg.theta import (
+    CompactThetaSketch,
+    ThetaSketch,
+    ThetaUnion,
+    theta_union,
+)
 from iceberg.write import (
     WriteOptions,
     partition_path,

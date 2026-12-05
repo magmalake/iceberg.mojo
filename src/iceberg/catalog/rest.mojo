@@ -36,6 +36,7 @@ from ..json import json_quote, parse_json, substr
 from ..manifest import DataFile
 from ..metadata import MAIN_BRANCH, REF_BRANCH, TableMetadata
 from ..schema import Schema
+from ..stats import set_statistics_body, write_table_stats
 from ..transforms import PartitionSpec
 from ..update_schema import (
     UpdateSchema,
@@ -676,6 +677,68 @@ struct RestCatalog(Copyable, Movable):
                 )
             var err = rest_error(
                 "update schema of " + namespace + "." + table, resp
+            )
+            raise err^
+
+    def compute_table_stats(
+        self,
+        namespace: String,
+        table: String,
+        columns: List[String] = List[String](),
+        retries: Int = 4,
+    ) raises -> Table:
+        """Sketch `columns` over the current snapshot, write the Puffin
+        statistics file into the table's location and commit it with one
+        `set-statistics` update behind `assert-table-uuid`. A 409 reloads and
+        sketches whatever snapshot is current then; a 5xx is reported as
+        unknown state. See `iceberg.stats`."""
+        var loaded = self.load_table(namespace, table)
+        var key = uuid4()
+        var attempt = 0
+        while True:
+            var stats = write_table_stats(loaded.io, loaded.metadata, columns)
+            var body = set_statistics_body(
+                namespace, table, loaded.metadata, stats
+            )
+            var resp = self._commit(
+                namespace, table, body, key, "set statistics of " + table
+            )
+            if resp.ok():
+                var out = loaded.copy()
+                var doc = parse_json(resp.text())
+                var loc = doc.opt_string(doc.root, "metadata-location", "")
+                var meta = doc.get(doc.root, "metadata")
+                if meta >= 0 and not doc.is_null(meta):
+                    out.metadata = TableMetadata.from_json(doc, meta)
+                else:
+                    out.metadata.statistics.append(stats.copy())
+                if loc != "":
+                    out.metadata.metadata_file_location = loc
+                    out.metadata_location = loc^
+                return out^
+            if resp.status >= 500:
+                raise Error(
+                    "iceberg: CommitStateUnknown — setting the statistics of "
+                    + namespace
+                    + "."
+                    + table
+                    + " returned "
+                    + String(resp.status)
+                    + " and may or may not have been applied; reload the"
+                    + " table before retrying: "
+                    + resp.body_excerpt(200)
+                )
+            try:
+                loaded.io.delete(stats.statistics_path)
+            except:
+                pass
+            if resp.status == 409 and attempt < retries:
+                attempt += 1
+                key = uuid4()
+                loaded = self.load_table(namespace, table)
+                continue
+            var err = rest_error(
+                "set statistics of " + namespace + "." + table, resp
             )
             raise err^
 

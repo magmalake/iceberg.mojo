@@ -133,6 +133,10 @@ carrow-scan-lib = { cmd = "mkdir -p build && mojo build --emit shared-lib tools/
 # back — then lets PyIceberg append to two of them and reads the result here.
 # Needs `uv`, which builds the venv; CI runs it as a fifth job.
 verify-writes = { cmd = "bash tools/verify_writes.sh" }
+# Theta sketches and table statistics against Apache DataSketches' own
+# Python bindings (bytes, estimates, unions, both ways), mmh3, PyIceberg and
+# DuckDB. Needs `uv`, like verify-writes. See tools/verify_theta.py.
+verify-theta = { cmd = "bash tools/verify_theta.sh" }
 # The SQL catalog's parity gate, both directions against PyIceberg's own
 # `SqlCatalog` over the same sqlite file. See tools/verify_sql_catalog.py.
 verify-sql-catalog = { cmd = "bash tools/verify_sql_catalog.sh" }
