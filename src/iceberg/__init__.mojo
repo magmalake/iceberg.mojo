@@ -36,10 +36,16 @@ from iceberg.append import (
 )
 from iceberg.batch import (
     ColumnBuilder,
+    ListCell,
     NestedBuilder,
     array_from_datums,
     batch_of,
     batch_of_columns,
+    bools_at,
+    floats_at,
+    ints_at,
+    list_at,
+    strings_at,
 )
 from iceberg.commit import (
     RemovedFile,

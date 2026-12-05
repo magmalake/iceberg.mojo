@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
-# Write fifty-one tables with this library — ten appended to, twenty-two
+# Write fifty-three tables with this library — ten appended to, twenty-two
 # deleted from or overwritten, four with structs, lists and maps in them,
 # five whose snapshots it expired (and whose old metadata files it deleted),
-# eight whose partition spec it changed between appends, and two with
-# branches and tags it made, wrote to and expired —
+# eight whose partition spec it changed between appends, two with lists of
+# primitives built by ColumnBuilder, and two with branches and tags it made,
+# wrote to and expired —
 # then read every one of them with PyIceberg 0.11.1 and DuckDB 1.5.5 and check
 # they agree, cell for cell. Then import a nested *scan* into pyarrow over the
 # Arrow C Data Interface. Finally let PyIceberg *append* to four of them, two
