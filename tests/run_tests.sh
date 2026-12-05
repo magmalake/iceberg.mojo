@@ -168,6 +168,12 @@ fi
 echo "== running tests"
 ICEBERG_TEST_ORPHAN_ROOT="$WORK/orphans" ./build/iceberg-test
 status=$?
+# A process of its own, because a peak resident size cannot be re-taken: a
+# streamed scan of one 256 MB file in 16 split tasks must stay well under the
+# file (#138). It writes the file under $WORK, which the cleanup removes.
+echo "== running the scan memory check"
+./build/iceberg-test --scan-memory "$WORK/scan-memory" || status=1
+rm -rf "$WORK/scan-memory"
 echo "== running theta sketch and table statistics tests"
 ./build/theta-test || status=1
 echo "== running SigV4 and Glue catalog tests"
