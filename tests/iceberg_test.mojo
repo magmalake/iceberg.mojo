@@ -6,8 +6,11 @@ PyIceberg, never by this implementation. See `tests/fixtures/PROVENANCE.md`.
 """
 
 from std.collections import Dict
+from std.ffi import external_call
 from std.memory import bitcast
 from std.os import getenv, makedirs
+from std.sys import argv
+from std.sys.info import CompilationTarget
 from std.pathlib import Path
 from std.testing import (
     TestSuite,
@@ -158,7 +161,15 @@ from iceberg.write import (
 )
 from std.memory import bitcast
 
-from parquet import ListSink, ParquetReader, RecordBatch
+from parquet import (
+    FileSink,
+    ListSink,
+    ParquetReader,
+    ParquetWriter,
+    RecordBatch,
+    WriterOptions,
+)
+from thrift import CompressionCodec
 from parquet_full import AllCodecs
 from parquet.arrow import (
     AT_FLOAT32,
@@ -10225,7 +10236,158 @@ def test_metadata_tables_shapes() raises:
         )
 
 
+# ══ scan memory (#138) ══════════════════════════════════════════════════════
+# A streamed scan of one large file split into many tasks used to grow to the
+# file's size on macOS: every task built a buffer as long as the file and the
+# allocator handed each task the block the last one freed, so the stretches
+# they filled added up. The check needs a fresh process, because a peak
+# resident size cannot be re-taken: tests/run_tests.sh runs
+# `iceberg-test --scan-memory <dir>`.
+comptime SCAN_MEMORY_ROWS = 8_000_000
+"""Four 8-byte columns: a 256 MB uncompressed file."""
+comptime SCAN_MEMORY_GROUP_ROWS = 125_000
+"""Row groups of 4 MB, so the file has 64 of them."""
+comptime SCAN_MEMORY_SPLIT = 16_000_000
+"""Four row groups a task: 16 tasks over the one file."""
+comptime SCAN_MEMORY_BOUND = 96 * 1024 * 1024
+"""What the scan may add to the process's peak resident size: under 0.4 of
+the file. Reading a task at a time holds its fetched chunks, its decoded
+rows and the next task being fetched, about four splits (64 MB); the file
+itself is 256 MB."""
+
+
+def _peak_rss_bytes() -> Int:
+    """`ru_maxrss`: bytes on macOS, KiB on Linux."""
+    var usage = List[Int64](length=18, fill=0)
+    _ = external_call["getrusage", Int32](Int32(0), usage.unsafe_ptr())
+    # Two `timeval`s (16 bytes each), then `ru_maxrss`.
+    comptime if CompilationTarget.is_linux():
+        return Int(usage[4]) * 1024
+    else:
+        return Int(usage[4])
+
+
+def _scan_memory_value(i: Int, column: Int) -> Int64:
+    """Values no dictionary or codec can shrink; column 1 is the row number."""
+    if column == 1:
+        return Int64(i)
+    var x = UInt64(i * 3 + column) * 0x9E3779B97F4A7C15
+    x ^= x >> 29
+    return Int64(x & 0x3FFFFFFFFFFFFFFF)
+
+
+def scan_memory_check(warehouse: String) raises:
+    """Writes one 256 MB data file of 64 row groups, a row group at a time,
+    then streams it back in 16 split tasks, one at a time, and fails if the
+    scan raised the peak resident size by `SCAN_MEMORY_BOUND` or more."""
+    var schema = Schema.parse(
+        '{"schema-id":0,"type":"struct","fields":['
+        '{"id":1,"name":"id","required":true,"type":"long"},'
+        '{"id":2,"name":"a","required":true,"type":"long"},'
+        '{"id":3,"name":"b","required":true,"type":"long"},'
+        '{"id":4,"name":"c","required":true,"type":"long"}]}'
+    )
+    makedirs(warehouse, exist_ok=True)
+    var table = FilesystemCatalog.local(warehouse).create_table(
+        String("db"),
+        String("big"),
+        schema,
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        2,
+    )
+    var dir = join_path(table.metadata.location, "data")
+    makedirs(dir, exist_ok=True)
+    var path = join_path(dir, "big.parquet")
+    var opts = WriterOptions()
+    opts.codec = CompressionCodec.UNCOMPRESSED.value
+    opts.row_group_size = SCAN_MEMORY_GROUP_ROWS
+    opts.use_dictionary = False
+    var writer = ParquetWriter[AllCodecs](opts^)
+    writer.add_metadata("iceberg.schema", schema.to_json())
+    var sink = FileSink(path)
+    var at = 0
+    while at < SCAN_MEMORY_ROWS:
+        var cols = List[ColumnBuilder]()
+        for c in range(1, 5):
+            var col = ColumnBuilder.of(schema, c)
+            for i in range(at, at + SCAN_MEMORY_GROUP_ROWS):
+                col.add_int(_scan_memory_value(i, c))
+            cols.append(col^)
+        var batch = batch_of(cols)
+        writer.write_batch_to(batch.arena, batch.roots, sink)
+        at += SCAN_MEMORY_GROUP_ROWS
+    var written = writer^.finish_to(sink)
+    sink.close()
+    var tx = table.new_append()
+    tx.add_data_file(
+        data_file_from_footer(
+            written.metadata,
+            written.file_size,
+            path,
+            schema,
+            PartitionSpec.unpartitioned(),
+            List[Datum](),
+            0,
+            WriteOptions(),
+        )
+    )
+    _ = tx.commit()
+
+    var options = ScanOptions()
+    options.files_at_once = 1
+    options.batch_size = 65536
+    var before = _peak_rss_bytes()
+    var reader = (
+        Table.load_local(table.metadata.location)
+        .scan()
+        .with_split_size(SCAN_MEMORY_SPLIT)
+        .to_batch_reader(options)
+    )
+    var tasks = reader.num_tasks()
+    var rows = 0
+    var ids: Int64 = 0
+    while True:
+        var next = reader.next_batch()
+        if not next:
+            break
+        var batch = next.take()
+        ref col = batch.column(0)
+        var p = col.values.unsafe_ptr().unsafe_bitcast[Int64]()
+        for k in range(batch.num_rows):
+            ids += p[k]
+        rows += batch.num_rows
+    var grew = _peak_rss_bytes() - before
+    print(
+        "scan memory:",
+        written.file_size // (1024 * 1024),
+        "MiB file,",
+        tasks,
+        "tasks,",
+        rows,
+        "rows, peak resident size grew by",
+        grew // (1024 * 1024),
+        "MiB (bound",
+        SCAN_MEMORY_BOUND // (1024 * 1024),
+        "MiB)",
+    )
+    assert_equal(tasks, 16)
+    assert_equal(rows, SCAN_MEMORY_ROWS)
+    var n = Int64(SCAN_MEMORY_ROWS)
+    assert_equal(ids, n * (n - 1) // 2)
+    assert_true(
+        grew < SCAN_MEMORY_BOUND,
+        "a split scan of one file grew the peak resident size by "
+        + String(grew // (1024 * 1024))
+        + " MiB",
+    )
+
+
 def main() raises:
+    var args = argv()
+    if len(args) >= 3 and args[1] == "--scan-memory":
+        scan_memory_check(String(args[2]))
+        return
     TestSuite.discover_tests[__functions_in_module()]().run()
 
 

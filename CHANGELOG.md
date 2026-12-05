@@ -29,6 +29,7 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 ### Fixed
 
 - The filesystem catalog creates, commits and loads tables under `s3a://` and `s3n://` warehouses (#135).
+- A streamed scan of one large file split into tasks no longer grows to the file's size on macOS, and a task without position deletes no longer allocates a flag per row of its file (#138).
 
 ## [0.13.3] - 2026-12-02
 

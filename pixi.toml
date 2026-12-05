@@ -115,6 +115,10 @@ bench = { cmd = "bash bench/run_bench.sh" }
 bench-expiry = { cmd = "mkdir -p build && mojo build bench/bench_expiry.mojo $ICEBERG_INCLUDES -o build/bench-expiry && rm -rf build/bench-expiry-wh && ./build/bench-expiry build/bench-expiry-wh 5000 --keep 168" }
 # Per-stage profile of a full scan: where the milliseconds actually go.
 profile = { cmd = "mkdir -p build && mojo build bench/profile_scan.mojo $ICEBERG_INCLUDES -o build/iceberg-profile && ICEBERG_BENCH_ROOT=${ICEBERG_BENCH_ROOT:-build/bench-warehouse} ./build/iceberg-profile" }
+# What a streamed scan holds against the table's layout (one large file in
+# splits, or many small files): `./build/scan-memory write|scan ...`, see
+# bench/scan_memory.mojo.
+scan-memory = { cmd = "mkdir -p build && mojo build bench/scan_memory.mojo $ICEBERG_INCLUDES -o build/scan-memory" }
 # The Arrow C Data Interface, from a nested scan into pyarrow. macOS wants
 # .dylib and Linux .so; the shared-library task reads $SHLIB_EXT.
 carrow-lib = { cmd = "mkdir -p build && mojo build --emit shared-lib tools/carrow_scan.mojo $ICEBERG_INCLUDES -o build/libibcarrow$SHLIB_EXT" }
