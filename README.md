@@ -76,6 +76,7 @@ operation needs it any more**.
 | `overwrite(batches, filter?)` | copy-on-write delete + append, one snapshot | PyIceberg, DuckDB |
 | `dynamic_partition_overwrite` | replaces exactly the partitions the rows land in | PyIceberg, DuckDB |
 | `expire_snapshots` | prunes snapshots, then unreachable files | itself, file by file |
+| `remove_orphan_files` | deletes old files nothing in the metadata references; dry run by default | itself, PyIceberg, DuckDB |
 | nested columns, read and written | struct / list / map, sub-field projection, nested predicates, `identity(addr.city)` | PyIceberg, DuckDB, pyarrow over the C Data Interface |
 
 Everything under this line is another magmalake tin, consumed by source path.
@@ -495,6 +496,50 @@ that fell off it once the new metadata is in place. A filesystem commit no
 longer lists the metadata directory: it looks for the one version it is about
 to write (a prefix listing) and reads `version-hint.text`, so its cost stays
 flat however many versions the table has.
+
+**Orphan files.** `remove_orphan_files(older_than_ms, dry_run)` finds the
+files nothing references at all — a failed or cancelled write's data files, a
+commit that lost its race, a stray statistics file — the way Java's
+`DeleteOrphanFiles` does, and more cautiously. It is a **dry run by default**:
+it returns the orphans with their sizes, their count and total bytes, and
+touches nothing; `dry_run=False` deletes them and reports what was deleted and
+what failed. `remove_orphan_files_with(OrphanOptions)` takes the rest
+(scheme and authority equivalences, the prefix-mismatch mode, the
+directories, the clock). Catalog tables (REST, SQL, Glue) work the same way,
+through the metadata and `FileIO` they were loaded with.
+
+* **Referenced** is everything the current metadata reaches: the metadata
+  file and every file in `metadata-log`; for every snapshot still listed (all
+  branches and tags), its manifest list, its manifests and every file in
+  them *whatever the entry's status* (data files, delete files, the Puffin
+  files of deletion vectors — Java skips `DELETED` entries); every
+  `statistics` and `partition-statistics` file; and the filesystem
+  catalog's own `version-hint.text`, claims and locks.
+* **Candidates** are the files under `<location>/data/` and
+  `<location>/metadata/`, and `write.data.path` / `write.metadata.path` when
+  they lie under the table location. One outside it is not listed (it may be
+  shared with other tables) but reported in `skipped_locations`;
+  `list_write_paths` lists it anyway. Names starting with `.` or `_` are
+  skipped, as Java's hidden-path filter does.
+* An **orphan** is a candidate no referenced location matches, with a
+  modification time older than `older_than_ms` — **three days** by default.
+  Less than a day is refused without `allow_short_older_than`, since a commit
+  in progress has files nothing references yet. A file whose modification
+  time cannot be read is never deleted.
+* Locations are compared after the `FileIO`'s rebasing, with local paths
+  resolved through symlinks, `s3a://` and `s3n://` taken as `s3://`,
+  `%`-escapes decoded and doubled slashes collapsed. The same path under a
+  different scheme or bucket that was not declared equal is an **error**
+  (Java's default `prefix-mismatch-mode`), never an orphan.
+* Nothing is deleted, and it raises, if a manifest list or manifest of a
+  listed snapshot cannot be read, if the listing holds a newer metadata
+  version than the one loaded (the table moved on, or was loaded from an old
+  metadata file), or if the listing matches none of the referenced files.
+
+Listing needs modification times: local directories, S3 and S3-compatible
+stores, and GCS have them; Azure and HTTP locations are refused. On S3 an
+object's time is when it was written and cannot be set back, which is why
+the S3 test uses a one-second cut with the override.
 
 ### Branches and tags
 
@@ -1472,6 +1517,7 @@ pixi run verify-pg-catalog  # the same, over PostgreSQL
 | `iceberg.update_spec` | `UpdateSpec` (`add_field`, `remove_field`, `rename_field`), `prepare_spec_update`, `spec_update_body` |
 | `iceberg.manage_snapshots` | `ManageSnapshots` (`create_branch`, `create_tag`, `replace_branch`, `replace_tag`, `fast_forward`, `rename_branch`, `drop_branch`, `drop_tag`, retention setters), `prepare_ref_update`, `ref_update_body`, `branch_state`, `onto_branch` |
 | `iceberg.maintain` | `expire_snapshots`, `expire_with_policy`, `ExpirePolicy`, `plan_expiry`, `delete_expired_files`, `ExpireResult` |
+| `iceberg.orphans` | `remove_orphan_files`, `plan_orphan_files`, `delete_orphan_files`, `OrphanOptions`, `OrphanResult`, `referenced_locations`, `list_with_times` |
 | `iceberg.metadata_log` | `trim_metadata_log`, `write.metadata.previous-versions-max`, `write.metadata.delete-after-commit.enabled` |
 | `iceberg.scan` | `TableScan`, `FileScanTask`, `BatchReader` — `plan_files`, `plan_files_with`, `to_table`, `to_batches`, `to_batch_reader`, `count` |
 | `iceberg.inspect` | `metadata_table` — `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests`, `files` as Arrow batches; `batch_json` |
@@ -1642,7 +1688,13 @@ iceberg-mojo snapshots <table>
 iceberg-mojo files     <table> [options]
 iceberg-mojo cat       <table> [options]
 iceberg-mojo inspect   <table> <name> [--schema]
+iceberg-mojo remove-orphan-files <table> [--older-than 3d] [--delete]
 ```
+
+`remove-orphan-files` prints the [orphan files](#delete-and-overwrite) with
+their sizes, then their count and total bytes. It is a dry run unless
+`--delete` is given. `--older-than` takes a duration (`36h`, `4d`; default
+`3d`); under `24h` it also needs `--allow-short-older-than`.
 
 `inspect` prints a [metadata table](#metadata-tables) as JSON rows, or its
 columns and Arrow types with `--schema`.

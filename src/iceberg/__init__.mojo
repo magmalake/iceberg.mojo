@@ -132,6 +132,20 @@ from iceberg.maintain import (
     expire_with_policy,
     plan_expiry,
 )
+from iceberg.orphans import (
+    DEFAULT_ORPHAN_AGE_MS,
+    ListedFile,
+    MIN_ORPHAN_AGE_MS,
+    OrphanOptions,
+    OrphanResult,
+    PREFIX_MISMATCH_ERROR,
+    PREFIX_MISMATCH_IGNORE,
+    delete_orphan_files,
+    list_with_times,
+    plan_orphan_files,
+    referenced_locations,
+    remove_orphan_files,
+)
 from iceberg.manage_snapshots import (
     ManageSnapshots,
     RefCommit,

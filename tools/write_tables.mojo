@@ -62,6 +62,7 @@ from iceberg.json import Json, parse_json
 from iceberg.catalog.filesystem import FilesystemCatalog, Table
 from iceberg.io import FileIO, join_path
 from iceberg.manage_snapshots import ManageSnapshots
+from iceberg.orphans import OrphanOptions
 from iceberg.schema import Schema
 from iceberg.transforms import PartitionField, PartitionSpec, parse_transform
 from iceberg.update_spec import UpdateSpec
@@ -409,6 +410,30 @@ def _expect(
     )
 
 
+def _remove_planted_orphans(table: Table, name: String) raises:
+    """Plants an uncommitted data file and a stray Puffin file, then has
+    `remove_orphan_files` delete exactly those two, with the clock moved four
+    days on, past the three-day default, so that every file is old enough;
+    the verifier then finds every
+    referenced file still there, and nothing unreferenced left."""
+    var io = FileIO.local()
+    var loc = table.metadata.location
+    io.write_all(loc + "/data/uncommitted-orphan.parquet", "PAR1".as_bytes())
+    io.write_all(loc + "/data/stray-orphan.puffin", "PFA1".as_bytes())
+    var opt = OrphanOptions()
+    opt.now_ms += 4 * DAY_MS
+    opt.dry_run = False
+    var r = table.remove_orphan_files_with(opt)
+    if len(r.deleted) != 2 or len(r.failed) != 0:
+        raise Error(
+            name
+            + ": remove_orphan_files deleted "
+            + String(len(r.deleted))
+            + " files, expected the 2 planted ones"
+        )
+    print("removed 2 planted orphans from exp." + name)
+
+
 def _seed_exp(
     catalog: FilesystemCatalog,
     schema: Schema,
@@ -449,6 +474,7 @@ def write_expire_tables(
     cow.refresh()
     var cow_ids = _ids_json(cow)
     var r1 = cow.expire_snapshots(-1, 2, False)
+    _remove_planted_orphans(cow, "cow_ident_v2")
     _expect(
         warehouse,
         "cow_ident_v2",
@@ -465,6 +491,7 @@ def write_expire_tables(
     _ = mor.delete_where(String('["=","id",3]'))
     var mor_ids = _ids_json(mor)
     var r2 = mor.expire_snapshots(-1, 1, False)
+    _remove_planted_orphans(mor, "mor_v3")
     _expect(
         warehouse,
         "mor_v3",

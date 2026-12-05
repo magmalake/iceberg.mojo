@@ -166,7 +166,7 @@ else
 fi
 
 echo "== running tests"
-./build/iceberg-test
+ICEBERG_TEST_ORPHAN_ROOT="$WORK/orphans" ./build/iceberg-test
 status=$?
 echo "== running theta sketch and table statistics tests"
 ./build/theta-test || status=1
