@@ -178,6 +178,7 @@ from .types import (
     P_TIMESTAMP_NS,
     P_UNKNOWN,
     P_UUID,
+    P_VARIANT,
     TK_PRIMITIVE,
     TypeStore,
 )
@@ -1480,10 +1481,10 @@ def _read_equality_deletes(
             names.append(reader.schema.fields[idx].name)
             var f = schema.find_field(eq.ids[j])
             ref t = schema.store.nodes[f.type]
-            if t.kind != TK_PRIMITIVE:
+            if t.kind != TK_PRIMITIVE or t.prim == P_VARIANT:
                 raise Error(
                     "iceberg: an equality delete cannot match on the nested"
-                    " field '"
+                    " or variant field '"
                     + f.name
                     + "'"
                 )

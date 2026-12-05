@@ -238,6 +238,7 @@ def main() raises:
     write_list_tables(catalog, warehouse)
     write_evolved_tables(catalog, schema, warehouse)
     write_ref_tables(catalog, schema)
+    write_variant_tables(catalog, warehouse)
 
 
 def seeded(
@@ -1071,3 +1072,94 @@ def write_ref_tables(catalog: FilesystemCatalog, schema: Schema) raises:
             String(len(t.metadata.snapshots)) + " snapshots",
             String(len(done.expired)) + " expired",
         )
+
+
+# ── variant (v3) ────────────────────────────────────────────────────────────
+comptime VARIANT_SCHEMA_JSON = String(
+    '{"schema-id":0,"type":"struct","fields":['
+    '{"id":1,"name":"id","required":true,"type":"long"},'
+    '{"id":2,"name":"v","required":false,"type":"variant"},'
+    '{"id":3,"name":"s","required":false,"type":{"type":"struct","fields":['
+    '{"id":4,"name":"inner","required":false,"type":"variant"},'
+    '{"id":5,"name":"n","required":false,"type":"int"}]}},'
+    '{"id":6,"name":"l","required":false,"type":{"type":"list",'
+    '"element-id":7,"element-required":false,"element":"variant"}}]}'
+)
+
+comptime VARIANT_ROWS = String(
+    "["
+    '{"id":0,"v":{"a":1,"tags":["x","y"],"ok":true,"nested":{"deep":null}},'
+    '"s":{"inner":[1,2],"n":7},"l":[{"x":1},null,"two"]},'
+    '{"id":1,"v":[1,2.5,-3,"s\\u00e9\\"q",null,false],'
+    '"s":{"inner":"in","n":null},"l":[]},'
+    '{"id":2,"v":"text","s":null,"l":null},'
+    '{"id":3,"v":9876543210,"s":{"inner":null,"n":3},"l":[1.5]},'
+    '{"id":4,"v":null,"s":{"inner":{"k":{}},"n":4},"l":[[],{}]},'
+    '{"id":5,"v":{},"s":{"inner":-128,"n":5},"l":[true]},'
+    '{"id":6,"v":[],"s":{"inner":0.001,"n":6},"l":["a","b"]},'
+    '{"id":7,"v":{"a":{"b":{"c":[{"d":1}]}}},"s":{"inner":true,"n":7},'
+    '"l":[null]},'
+    '{"id":8,"v":-1.25e10,"s":{"inner":"","n":8},"l":[{"y":[]}]},'
+    '{"id":9,"v":"a much longer string than sixty-four bytes, so it is'
+    ' not a short string in the encoding","s":{"inner":32767,"n":9},'
+    '"l":[2147483648]}'
+    "]"
+)
+"""The rows the `var` tables are written from. A top-level JSON `null` is a
+null cell; a `null` inside an object or array is a variant null."""
+
+
+def variant_batch(schema: Schema, start: Int, n: Int) raises -> RecordBatch:
+    var doc = parse_json(VARIANT_ROWS)
+    var ids = ColumnBuilder.of(schema, 1)
+    var v = NestedBuilder.of(schema, 2)
+    var s = NestedBuilder.of(schema, 3)
+    var l = NestedBuilder.of(schema, 6)
+    for k in range(n):
+        var row = doc.at(doc.root, start + k)
+        ids.add(Datum.long_(doc.req_int(row, "id")))
+        v.add(doc.dump(doc.get(row, "v")))
+        s.add(doc.dump(doc.get(row, "s")))
+        l.add(doc.dump(doc.get(row, "l")))
+    return batch_of_columns([ids.build_tree(), v.build(), s.build(), l.build()])
+
+
+def write_variant_tables(catalog: FilesystemCatalog, warehouse: String) raises:
+    """The `var` namespace (v3 only): a `variant` column at the top, in a
+    struct and as a list element. `plain_v3` is appended to twice;
+    `mor_v3` and `cow_v3` then lose ids 1 and 6 by a deletion vector and by
+    a copy-on-write rewrite."""
+    var schema = Schema.parse(VARIANT_SCHEMA_JSON)
+    var io = FileIO.local()
+    io.write_all(
+        join_path(join_path(warehouse, "var"), "rows.json"),
+        VARIANT_ROWS.as_bytes(),
+    )
+    var names: List[String] = [
+        String("plain_v3"),
+        String("mor_v3"),
+        String("cow_v3"),
+    ]
+    for k in range(len(names)):
+        var table = catalog.create_table(
+            String("var"),
+            names[k],
+            schema,
+            PartitionSpec.unpartitioned(),
+            Dict[String, String](),
+            3,
+        )
+        for b in range(2):
+            var batches = List[RecordBatch]()
+            batches.append(variant_batch(schema, b * 5, 5))
+            var tx = table.new_append()
+            tx.add_batches(batches)
+            _ = tx.commit()
+            table.refresh()
+        if k > 0:
+            var mode = String("merge-on-read") if k == 1 else String(
+                "copy-on-write"
+            )
+            _ = table.delete_where(String('["in","id",[1,6]]'), mode)
+            table.refresh()
+        print("wrote var." + names[k])

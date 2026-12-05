@@ -74,6 +74,7 @@ from ..update_schema import UpdateSchema, prepare_schema_update
 from ..update_spec import UpdateSpec, prepare_spec_update
 from ..util import now_ms, random_long, uuid4, zero_pad
 from ..write import WriteOptions, write_data_files
+from ..variant import check_variant_rules
 from .version_lock import (
     release_version_lock,
     take_version_lock,
@@ -1209,6 +1210,7 @@ def new_table_metadata(
             + String(format_version)
             + " cannot be written by this build"
         )
+    check_variant_rules(schema, format_version, spec, [])
     var m = TableMetadata()
     m.format_version = format_version
     m.table_uuid = uuid4()
