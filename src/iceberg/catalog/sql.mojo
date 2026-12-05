@@ -68,10 +68,13 @@ from ..append import (
     prepare_append,
 )
 from ..delete import (
-    prepare_delete,
+    plan_delete_where,
+    plan_dynamic_partition_overwrite,
+    plan_overwrite,
     prepare_dynamic_partition_overwrite,
     prepare_overwrite,
 )
+from ..isolation import PlannedChange, apply_planned
 from ..io import FileIO, dirname, join_path
 from ..manage_snapshots import (
     ManageSnapshots,
@@ -793,19 +796,40 @@ struct SqlCatalog(Movable):
         mode: String,
         retries: Int = 4,
         branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
     ) raises -> Table:
         """A delete or an overwrite, committed through the same guarded swap
         an append uses — the plan is entirely in the manifest list, so there
         is no per-operation update to the catalog row. To `branch`, planned
-        against its head, when it is not `main`."""
+        against its head, when it is not `main`.
+
+        An overwrite without an `isolation_level` is re-planned after a lost
+        swap. A delete, and an overwrite with one, are planned once and
+        committed by `commit_planned`'s rules."""
         var loaded = self.load_table(namespace, name)
+        if kind == COMMIT_DELETE or isolation_level != "":
+            var state = branch_state(loaded.metadata, branch)
+            var planned: PlannedChange
+            if kind == COMMIT_DELETE:
+                planned = plan_delete_where(
+                    loaded.io, state, filter_dsl, mode, isolation_level
+                )
+            elif kind == COMMIT_OVERWRITE:
+                planned = plan_overwrite(
+                    loaded.io, state, batches, filter_dsl, isolation_level
+                )
+            else:
+                planned = plan_dynamic_partition_overwrite(
+                    loaded.io, state, batches, isolation_level
+                )
+            return self._commit_planned_on(
+                loaded^, namespace, name, planned, retries, branch
+            )
         var attempt = 0
         while True:
             var result: AppendResult
             var state = branch_state(loaded.metadata, branch)
-            if kind == COMMIT_DELETE:
-                result = prepare_delete(loaded.io, state, filter_dsl, mode)
-            elif kind == COMMIT_OVERWRITE:
+            if kind == COMMIT_OVERWRITE:
                 result = prepare_overwrite(
                     loaded.io, state, batches, filter_dsl
                 )
@@ -814,6 +838,81 @@ struct SqlCatalog(Movable):
                     loaded.io, state, batches
                 )
             result = onto_branch(result^, loaded.metadata, branch)
+            var version = next_metadata_version(result.metadata)
+            var new_path = join_path(
+                dirname(loaded.metadata_location), metadata_file_name(version)
+            )
+            var forgotten = trim_metadata_log(result.metadata)
+            self.io.write_new(new_path, result.metadata.to_json().as_bytes())
+            if self._guarded_swap(
+                namespace, name, loaded.metadata_location, new_path
+            ):
+                if len(forgotten) > 0 and delete_after_commit(result.metadata):
+                    _ = delete_metadata_files(self.io, forgotten)
+                var out = loaded.copy()
+                out.metadata = result.metadata.copy()
+                out.metadata.metadata_file_location = new_path
+                out.metadata_location = new_path
+                return out^
+            try:
+                self.io.delete(new_path)
+            except:
+                pass
+            attempt += 1
+            if attempt > retries:
+                raise Error(
+                    "iceberg: commit failed — table has been updated by"
+                    " another process: "
+                    + namespace
+                    + "."
+                    + name
+                )
+            loaded = self.load_table(namespace, name)
+
+    def commit_planned(
+        mut self,
+        namespace: String,
+        name: String,
+        planned: PlannedChange,
+        retries: Int = 4,
+        branch: String = MAIN_BRANCH,
+    ) raises -> Table:
+        """Commit a change planned once (`plan_delete`, `plan_overwrite`,
+        `plan_dynamic_partition_overwrite`) on a state of the table that may
+        be older than the catalog's.
+
+        Each attempt checks the commits since the change's starting snapshot
+        against the head of `branch` (`isolation.apply_planned`) and swaps in
+        the same files on top of it. A lost swap reloads and tries again; a
+        validation failure raises at once, before anything is written.
+        """
+        return self._commit_planned_on(
+            self.load_table(namespace, name),
+            namespace,
+            name,
+            planned,
+            retries,
+            branch,
+        )
+
+    def _commit_planned_on(
+        mut self,
+        var loaded: Table,
+        namespace: String,
+        name: String,
+        planned: PlannedChange,
+        retries: Int,
+        branch: String,
+    ) raises -> Table:
+        var attempt = 0
+        while True:
+            var result = onto_branch(
+                apply_planned(
+                    loaded.io, branch_state(loaded.metadata, branch), planned
+                ),
+                loaded.metadata,
+                branch,
+            )
             var version = next_metadata_version(result.metadata)
             var new_path = join_path(
                 dirname(loaded.metadata_location), metadata_file_name(version)
@@ -1006,6 +1105,7 @@ struct SqlCatalog(Movable):
         mode: String = String(""),
         retries: Int = 4,
         branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
     ) raises -> Table:
         """`DELETE FROM t WHERE <filter>`, committed through the catalog."""
         return self.commit_change(
@@ -1017,6 +1117,7 @@ struct SqlCatalog(Movable):
             mode,
             retries,
             branch,
+            isolation_level,
         )
 
     def overwrite(
@@ -1027,6 +1128,7 @@ struct SqlCatalog(Movable):
         filter_dsl: String = String('["true"]'),
         retries: Int = 4,
         branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
     ) raises -> Table:
         """Delete what the filter matches and add `batches`, in one snapshot."""
         return self.commit_change(
@@ -1038,6 +1140,7 @@ struct SqlCatalog(Movable):
             String(""),
             retries,
             branch,
+            isolation_level,
         )
 
     def dynamic_partition_overwrite(
@@ -1047,6 +1150,7 @@ struct SqlCatalog(Movable):
         batches: List[RecordBatch],
         retries: Int = 4,
         branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
     ) raises -> Table:
         """Replace exactly the partitions the new rows land in."""
         return self.commit_change(
@@ -1058,4 +1162,5 @@ struct SqlCatalog(Movable):
             String(""),
             retries,
             branch,
+            isolation_level,
         )

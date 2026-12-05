@@ -19,6 +19,10 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 - Partition spec evolution: `UpdateSpec` adds, removes and renames partition fields, committed through the filesystem, REST and SQL catalogs (#116).
 - `GlueCatalog` for the AWS Glue Data Catalog, and SigV4 signing for `RestCatalog` (`rest.sigv4-enabled`), tested against local mocks, not AWS (#122).
 
+### Changed
+
+- `delete_where` is planned once and checked against concurrent commits at `write.delete.isolation-level` (default `serializable`, so a concurrent append that can match the filter now refuses it); `overwrite` and `dynamic_partition_overwrite` too when given an `isolation_level` (#119).
+
 ## [0.13.3] - 2026-12-02
 
 ### Changed
