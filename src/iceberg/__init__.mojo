@@ -22,8 +22,9 @@ merge-on-read with deletion vectors on v3 and position delete files on v2),
 `delete_by_equality`, `overwrite`, `dynamic_partition_overwrite` and
 `expire_snapshots`, each committed optimistically against a filesystem layout
 or a REST catalog — and schema changes (`UpdateSchema`: add, rename, make
-optional, widen, delete, move) and partition spec changes (`UpdateSpec`: add,
-remove, rename) through the same commit paths.
+optional, widen, delete, move), partition spec changes (`UpdateSpec`: add,
+remove, rename) and branch and tag changes (`ManageSnapshots`) through the
+same commit paths; every write can go to a branch other than `main`.
 """
 
 from iceberg.append import (
@@ -129,6 +130,14 @@ from iceberg.maintain import (
     expire_snapshots,
     expire_with_policy,
     plan_expiry,
+)
+from iceberg.manage_snapshots import (
+    ManageSnapshots,
+    RefCommit,
+    branch_state,
+    onto_branch,
+    prepare_ref_update,
+    ref_update_body,
 )
 from iceberg.manifest import (
     DATA_FILE_WIRE_VERSION,

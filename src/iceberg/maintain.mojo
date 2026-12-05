@@ -228,7 +228,12 @@ def plan_expiry(
         var max_age = (
             r.max_ref_age_ms if r.has_max_ref_age_ms else policy.max_ref_age_ms
         )
-        if r.name != MAIN_BRANCH and max_age >= 0 and r.snapshot_id in at:
+        if r.name != MAIN_BRANCH and r.snapshot_id not in at:
+            # A ref to a snapshot the table does not have: Java's
+            # `RemoveSnapshots` drops it as invalid.
+            plan.removed_refs.append(r.name)
+            continue
+        if r.name != MAIN_BRANCH and max_age >= 0:
             var ts = metadata.snapshots[at[r.snapshot_id]].timestamp_ms
             if policy.now_ms - ts > max_age:
                 plan.removed_refs.append(r.name)

@@ -30,6 +30,13 @@ Two tables in the `lists` namespace, `prim_v2` and `prim_v3`, hold
 `list<primitive>` columns built by `ColumnBuilder` rather than from JSON, and
 `lists/rows.json` holds their rows.
 
+Then two tables in the `refs` namespace (`refs_v2`, `refs_v3`, partitioned
+by `identity(region)`) with **branches and tags**: tags and branches with
+retention settings, an append, a merge-on-read delete and an overwrite on a
+branch, a dynamic partition overwrite on a branch its first write creates, a
+rename, a fast-forward, a dropped tag, then an expiry that a tag survives
+(see `write_ref_tables`).
+
 Everything here goes through the public API: `FilesystemCatalog.create_table`,
 `Table.new_append()`, `commit()`, `delete_where()`, `overwrite()`,
 `dynamic_partition_overwrite()`.
@@ -54,6 +61,7 @@ from iceberg.batch import (
 from iceberg.json import Json, parse_json
 from iceberg.catalog.filesystem import FilesystemCatalog, Table
 from iceberg.io import FileIO, join_path
+from iceberg.manage_snapshots import ManageSnapshots
 from iceberg.schema import Schema
 from iceberg.transforms import PartitionField, PartitionSpec, parse_transform
 from iceberg.update_spec import UpdateSpec
@@ -229,6 +237,7 @@ def main() raises:
     write_nested_tables(catalog, warehouse)
     write_list_tables(catalog, warehouse)
     write_evolved_tables(catalog, schema, warehouse)
+    write_ref_tables(catalog, schema)
 
 
 def seeded(
@@ -984,3 +993,81 @@ def write_evolved_tables(
     _ = e.expire_snapshots(-1, 1, False)
     e.refresh()
     _plans(warehouse, String("exp_v2"), e)
+
+
+# ── branches and tags ───────────────────────────────────────────────────────
+comptime DAY_MS: Int64 = 86400000
+
+
+def write_ref_tables(catalog: FilesystemCatalog, schema: Schema) raises:
+    """`refs.refs_v<n>`, step by step (`tools/verify_written.py` has the
+    same plan in `REF_PLAN` and checks every ref's rows):
+
+    1. ids 0..5 and 6..11 on main (snapshots S1, S2);
+    2. tag `t_first` at S1 (max-ref-age 30 days), branch `audit` at S2
+       (min-snapshots-to-keep 2, max-ref-age 10 days), branch `stale` at S1,
+       tag `t_tmp` at S2;
+    3. on `audit`: ids 100..102 appended, ids 1 and 101 deleted
+       (merge-on-read), and `id < 3` overwritten by ids 200, 201;
+    4. on `dyn`, which that write creates from main: ids 300 (eu) and 301
+       (us) as a dynamic partition overwrite;
+    5. ids 12..17 on main (S3);
+    6. tag `t_audit` at audit's head, `t_tmp` dropped, `stale` renamed
+       `old` and fast-forwarded to main;
+    7. an expiry keeping one snapshot per branch unless the branch says
+       otherwise: S2 and audit's first snapshot go, S1 stays for `t_first`.
+    """
+    for v in [2, 3]:
+        var name = "refs_v" + String(v)
+        var t = catalog.create_table(
+            String("refs"),
+            name,
+            schema,
+            spec_for(String("ident")),
+            Dict[String, String](),
+            v,
+        )
+        _append(t, schema, 0, 6)
+        var s1 = t.metadata.current_snapshot_id
+        _append(t, schema, 6, 6)
+        var m = ManageSnapshots()
+        m.create_tag("t_first", s1)
+        m.set_max_ref_age_ms("t_first", 30 * DAY_MS)
+        m.create_branch("audit")
+        m.set_min_snapshots_to_keep("audit", 2)
+        m.set_max_ref_age_ms("audit", 10 * DAY_MS)
+        m.create_branch("stale", s1)
+        m.create_tag("t_tmp", t.metadata.current_snapshot_id)
+        _ = t.manage_snapshots(m)
+
+        var audit = List[RecordBatch]()
+        audit.append(make_batch(schema, 100, 3))
+        _ = t.append(audit, branch="audit")
+        _ = t.delete_where('["in","id",[1,101]]', "merge-on-read", "audit")
+        var over = List[RecordBatch]()
+        over.append(make_batch(schema, 200, 2))
+        _ = t.overwrite(over, '["<","id",3]', "audit")
+        var dyn = List[RecordBatch]()
+        dyn.append(make_batch(schema, 300, 2))
+        _ = t.dynamic_partition_overwrite(dyn, "dyn")
+        t.refresh()
+        _append(t, schema, 12, 6)
+
+        var audit_head = t.metadata.refs[
+            t.metadata.ref_index("audit")
+        ].snapshot_id
+        var after = ManageSnapshots()
+        after.create_tag("t_audit", audit_head)
+        after.drop_tag("t_tmp")
+        after.rename_branch("stale", "old")
+        after.fast_forward("old", "main")
+        _ = t.manage_snapshots(after)
+        var done = t.expire_snapshots(-1, 1, False)
+        t.refresh()
+        print(
+            "wrote refs." + name,
+            "v" + String(v),
+            String(len(t.metadata.refs)) + " refs",
+            String(len(t.metadata.snapshots)) + " snapshots",
+            String(len(done.expired)) + " expired",
+        )

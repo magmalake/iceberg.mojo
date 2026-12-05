@@ -27,6 +27,7 @@ from iceberg.batch import (
 )
 from iceberg.values import Datum
 from iceberg.catalog.sql import SqlCatalog
+from iceberg.manage_snapshots import ManageSnapshots
 from iceberg.schema import Schema
 from iceberg.transforms import PartitionField, PartitionSpec, parse_transform
 from iceberg.update_schema import UpdateSchema
@@ -250,5 +251,27 @@ def main() raises:
     p2.append(make_batch(schema, 6, 6))
     _ = cat.append("db", "pe", p2)
     print("SPEC_EVOLVED db.pe " + respec.metadata.spec().to_json())
+
+    # Branches and tags through the catalog: ids 0..5 on main, tagged `t1`
+    # (max-ref-age three days); branch `dev` (min-snapshots-to-keep 2) gets
+    # ids 6..8 and loses id 0; main then gets ids 9..11.
+    _ = cat.create_table("db", "br", schema)
+    var r1 = List[RecordBatch]()
+    r1.append(make_batch(schema, 0, 6))
+    var first = cat.append("db", "br", r1)
+    var refs = ManageSnapshots()
+    refs.create_tag("t1", first.metadata.current_snapshot_id)
+    refs.set_max_ref_age_ms("t1", 3 * 86400000)
+    refs.create_branch("dev")
+    refs.set_min_snapshots_to_keep("dev", 2)
+    _ = cat.manage_snapshots("db", "br", refs)
+    var r2 = List[RecordBatch]()
+    r2.append(make_batch(schema, 6, 3))
+    _ = cat.append("db", "br", r2, branch="dev")
+    _ = cat.delete_where("db", "br", '["=","id",0]', branch="dev")
+    var r3 = List[RecordBatch]()
+    r3.append(make_batch(schema, 9, 3))
+    var last = cat.append("db", "br", r3)
+    print("REFS db.br " + String(len(last.metadata.refs)))
 
     print("OK")

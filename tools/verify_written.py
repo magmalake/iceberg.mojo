@@ -32,10 +32,20 @@ rows, with and without a filter; PyIceberg plans the same files we planned
 for each filter; and every data file's partition tuple is what PyIceberg's
 transforms of its spec give for each of the file's rows.
 
+The `refs` namespace holds tables with branches and tags we made, wrote to
+and expired. PyIceberg reads every ref (`refs()`: names, types, snapshot ids,
+retention) and each ref's rows, and the retention settings must be what
+PyIceberg's own `manage_snapshots()` commits for the same calls; DuckDB reads
+the table, and each ref's snapshot where it can.
+
 Finally it does the interop in the other direction: PyIceberg *appends* to a
-table we created, which the Mojo reader then has to read.
+table we created, which the Mojo reader then has to read; and PyIceberg
+creates a tag and a branch, with retention, on a refs table and appends to
+the branch, and the Mojo CLI (`--mojo-cli`) has to see those refs as
+PyIceberg does and read each one's rows as PyIceberg reads them.
 
 Usage:  verify_written.py <warehouse-dir> [--append-with-pyiceberg]
+                          [--mojo-cli <iceberg-mojo>]
 """
 import json
 import math
@@ -1610,9 +1620,244 @@ def verify_evolved_table(name, table_dir, con, case, plans):
     return facts
 
 
+# ── branches and tags ───────────────────────────────────────────────────────
+# `refs.refs_v<n>`: what `write_ref_tables` in tools/write_tables.mojo did,
+# as the rows each ref must hold. S1 is ids 0..5, S2 0..11 and S3 0..17 on
+# main; `audit` branched at S2, appended 100..102, deleted 1 and 101 and
+# overwrote `id < 3` with 200, 201; `dyn` was created from S2 by a dynamic
+# partition overwrite with 300 (eu) and 301 (us), so the eu and us rows of S2
+# are gone from it.
+DAY_MS = 86_400_000
+_AUDIT = [i for i in range(3, 12)] + [100, 102, 200, 201]
+REF_PLAN = {
+    "main": ("branch", list(range(18))),
+    "old": ("branch", list(range(18))),
+    "t_first": ("tag", list(range(6))),
+    "audit": ("branch", _AUDIT),
+    "t_audit": ("tag", _AUDIT),
+    "dyn": ("branch", [2, 3, 4, 7, 8, 9, 300, 301]),
+}
+
+
+def _ref_facts(refs):
+    return {
+        name: (str(r.snapshot_ref_type), r.max_ref_age_ms,
+               r.max_snapshot_age_ms, r.min_snapshots_to_keep)
+        for name, r in refs.items()
+    }
+
+
+_REF_ORACLE = []
+
+
+def pyiceberg_ref_oracle():
+    """The refs PyIceberg's own `manage_snapshots()` commits for the calls
+    `write_ref_tables` made, on a scratch table of its own: types and
+    retention (the snapshot ids are the table's, checked by rows)."""
+    if _REF_ORACLE:
+        return _REF_ORACLE[0]
+    import tempfile
+
+    import pyarrow as pa
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    d = tempfile.mkdtemp()
+    cat = SqlCatalog("oracle", uri="sqlite:///%s/c.db" % d, warehouse="file://" + d)
+    cat.create_namespace("o")
+    t = cat.create_table("o.t", pa.schema([("id", pa.int64())]))
+    t.append(pa.table({"id": pa.array([1], pa.int64())}))
+    s = t.current_snapshot().snapshot_id
+    with t.manage_snapshots() as ms:
+        ms.create_tag(s, "t_first", max_ref_age_ms=30 * DAY_MS)
+        ms.create_branch(s, "audit", max_ref_age_ms=10 * DAY_MS,
+                         min_snapshots_to_keep=2)
+        ms.create_branch(s, "dyn")
+        ms.create_branch(s, "old")
+        ms.create_tag(s, "t_audit")
+    t = cat.load_table("o.t")
+    _REF_ORACLE.append(_ref_facts(t.refs()))
+    cat.close()
+    return _REF_ORACLE[0]
+
+
+def _ref_ids(t, name):
+    return sorted(r["id"] for r in t.scan(selected_fields=("id",)).use_ref(name)
+                  .to_arrow().to_pylist())
+
+
+def verify_ref_table(name, table_dir, con):
+    """A table with branches and tags we made: PyIceberg sees every ref as
+    its own `manage_snapshots` would have made it and reads each one's rows;
+    DuckDB reads the table; only main's snapshots are logged; the expiry left
+    what every ref reaches and nothing else."""
+    from pyiceberg.table import StaticTable
+
+    meta = latest_metadata(table_dir)
+    t = StaticTable.from_metadata("file://" + meta)
+    refs = t.refs()
+    check(sorted(refs) == sorted(REF_PLAN),
+          "refs.%s: refs %s, expected %s" % (name, sorted(refs), sorted(REF_PLAN)))
+    oracle = pyiceberg_ref_oracle()
+    got = _ref_facts(refs)
+    for ref in REF_PLAN:
+        check(got[ref] == oracle[ref],
+              "refs.%s: %s is %r, PyIceberg commits %r" % (name, ref, got[ref], oracle[ref]))
+        kind, ids = REF_PLAN[ref]
+        check(str(refs[ref].snapshot_ref_type) == kind,
+              "refs.%s: %s is a %s" % (name, ref, refs[ref].snapshot_ref_type))
+        rows = _ref_ids(t, ref)
+        check(rows == sorted(ids),
+              "refs.%s: PyIceberg reads %s as %s, wrote %s" % (name, ref, rows, sorted(ids)))
+    by_id = {s.snapshot_id: s for s in t.metadata.snapshots}
+    check(t.metadata.current_snapshot_id == refs["main"].snapshot_id,
+          "refs.%s: the current snapshot is not main's head" % name)
+    check(refs["old"].snapshot_id == refs["main"].snapshot_id,
+          "refs.%s: old was not fast-forwarded to main" % name)
+    check(refs["t_audit"].snapshot_id == refs["audit"].snapshot_id,
+          "refs.%s: t_audit is not audit's head" % name)
+    # S1 survives the expiry for `t_first` alone: main's ancestors from it
+    # onwards (S2) are gone, and it is the root.
+    first = by_id[refs["t_first"].snapshot_id]
+    check(first.parent_snapshot_id is None, "refs.%s: t_first is not the root" % name)
+    check(len(t.metadata.snapshots) == 5,
+          "refs.%s: %d snapshots, expected 5 (S1, two of audit's, dyn's, S3)"
+          % (name, len(t.metadata.snapshots)))
+    audit = by_id[refs["audit"].snapshot_id]
+    check(audit.parent_snapshot_id in by_id,
+          "refs.%s: audit kept fewer than its min-snapshots-to-keep" % name)
+    check(by_id[audit.parent_snapshot_id].parent_snapshot_id not in by_id,
+          "refs.%s: audit kept more than it needed" % name)
+    check(audit.summary.operation.value == "overwrite",
+          "refs.%s: audit's head is a %s" % (name, audit.summary.operation))
+    check(by_id[audit.parent_snapshot_id].summary.operation.value == "delete",
+          "refs.%s: audit's head's parent is not the delete" % name)
+    mains = {refs["main"].snapshot_id, refs["t_first"].snapshot_id}
+    for e in t.metadata.snapshot_log:
+        check(e.snapshot_id in mains,
+              "refs.%s: snapshot-log names %d, not a main snapshot" % (name, e.snapshot_id))
+    referenced = _referenced_files(t)
+    for path in referenced:
+        check(os.path.exists(path), "refs.%s: %s is referenced but gone" % (name, path))
+    on_disk = set()
+    for root, _dirs, files in os.walk(table_dir):
+        for f in files:
+            if f.endswith((".parquet", ".avro", ".puffin")):
+                on_disk.add(os.path.abspath(os.path.join(root, f)))
+    left = sorted(on_disk - {os.path.abspath(r) for r in referenced})
+    check(not left, "refs.%s: files nothing references: %s" % (name, left))
+
+    facts = {"name": "refs." + name, "refs": len(refs),
+             "snapshots": len(t.metadata.snapshots)}
+    if con is not None:
+        try:
+            compare("refs.%s/duckdb" % name, duckdb_rows(con, meta),
+                    rows_of(REF_PLAN["main"][1]))
+            facts["duckdb_rows"] = len(REF_PLAN["main"][1])
+        except Failure:
+            raise
+        except Exception as e:
+            facts["duckdb_error"] = str(e).split("\n")[0]
+        # Each ref's snapshot, where DuckDB's `snapshot_from_id` works.
+        try:
+            for ref, (_kind, ids) in REF_PLAN.items():
+                d = sorted(r[0] for r in con.execute(
+                    "SELECT id FROM iceberg_scan(?, snapshot_from_id => ?)",
+                    [meta, refs[ref].snapshot_id]).fetchall())
+                check(d == sorted(ids), "refs.%s: DuckDB reads %s as %s" % (name, ref, d))
+            facts["duckdb_refs"] = len(REF_PLAN)
+        except Failure:
+            raise
+        except Exception as e:
+            facts["duckdb_refs_error"] = str(e).split("\n")[0]
+    return facts
+
+
+def _mojo(cli, *args):
+    import subprocess
+
+    out = subprocess.run([cli] + list(args), capture_output=True, text=True)
+    if out.returncode != 0:
+        raise Failure("iceberg-mojo %s: %s" % (" ".join(args), out.stderr.strip()))
+    return out.stdout
+
+
+def pyiceberg_refs_then_mojo(table_dir, cli):
+    """PyIceberg tags main, branches from `t_first` with retention, appends
+    to that branch and makes another branch by appending to it; the Mojo CLI
+    must list those refs as PyIceberg does and read each ref's rows as
+    PyIceberg reads them."""
+    import datetime as dt
+
+    import pyarrow as pa
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    warehouse = os.path.dirname(os.path.dirname(table_dir))
+    catalog = SqlCatalog("interop", **{
+        "uri": "sqlite:///%s/interop.db" % warehouse,
+        "warehouse": "file://%s" % warehouse,
+    })
+    try:
+        catalog.create_namespace("refs")
+    except Exception:
+        pass
+    ident = "refs." + os.path.basename(table_dir)
+    try:
+        catalog.drop_table(ident)
+    except Exception:
+        pass
+    t = catalog.register_table(ident, "file://" + latest_metadata(table_dir))
+    main = t.refs()["main"].snapshot_id
+    first = t.refs()["t_first"].snapshot_id
+    with t.manage_snapshots() as ms:
+        ms.create_tag(main, "py_tag", max_ref_age_ms=5 * DAY_MS)
+        ms.create_branch(first, "py_branch", max_ref_age_ms=9 * DAY_MS,
+                         max_snapshot_age_ms=2 * DAY_MS, min_snapshots_to_keep=3)
+    t = catalog.load_table(ident)
+
+    def rows(ids):
+        r = rows_of(ids)
+        return pa.Table.from_pydict({
+            "id": ids,
+            "region": [r[i][0] for i in ids],
+            "amount": [r[i][1] for i in ids],
+            "ts": [dt.datetime(1970, 1, 1) + dt.timedelta(microseconds=r[i][2])
+                   for i in ids],
+            "ok": [r[i][3] for i in ids],
+        }, schema=t.schema().as_arrow())
+
+    t.append(rows([400, 401, 402]), branch="py_branch")
+    t = catalog.load_table(ident)
+    t.append(rows([500]), branch="py_new")
+    t = catalog.load_table(ident)
+    meta = t.metadata_location.replace("file://", "")
+    theirs = {r["name"]: r for r in t.inspect.refs().to_pylist()}
+    ours = {r["name"]: r for r in json.loads(_mojo(cli, "inspect", meta, "refs"))}
+    check(sorted(ours) == sorted(theirs),
+          "pyiceberg refs: we see %s, PyIceberg %s" % (sorted(ours), sorted(theirs)))
+    for name, r in theirs.items():
+        o = ours[name]
+        for k in ("snapshot_id", "max_reference_age_in_ms", "min_snapshots_to_keep",
+                  "max_snapshot_age_in_ms"):
+            check(o[k] == r[k], "pyiceberg ref %s: our %s %r, PyIceberg's %r" % (
+                name, k, o[k], r[k]))
+        check(o["type"].lower() == str(r["type"]).lower(),
+              "pyiceberg ref %s: we see a %s, PyIceberg a %s" % (name, o["type"], r["type"]))
+        want = _ref_ids(t, name)
+        got = sorted(int(line) for line in _mojo(
+            cli, "cat", meta, "--ref", name, "--select", "id", "--format", "csv"
+        ).splitlines()[1:] if line.strip())
+        check(got == want, "pyiceberg ref %s: we read %s, PyIceberg %s" % (name, got, want))
+    check(_ref_ids(t, "py_branch") == list(range(6)) + [400, 401, 402],
+          "pyiceberg ref py_branch: PyIceberg reads %s" % _ref_ids(t, "py_branch"))
+    return {"name": ident, "pyiceberg_refs": sorted(theirs), "metadata": meta}
+
+
 def main():
     warehouse = os.path.abspath(sys.argv[1])
     do_append = "--append-with-pyiceberg" in sys.argv
+    mojo_cli = None
+    if "--mojo-cli" in sys.argv:
+        mojo_cli = os.path.abspath(sys.argv[sys.argv.index("--mojo-cli") + 1])
     db = os.path.join(warehouse, "db")
     try:
         import duckdb
@@ -1783,6 +2028,22 @@ def main():
     else:
         failures.append("evo: the spec-evolution tables were never written")
 
+    refns = os.path.join(warehouse, "refs")
+    ref_tables = ("refs_v2", "refs_v3")
+    for name in ref_tables:
+        table_dir = os.path.join(refns, name)
+        try:
+            check(os.path.isdir(os.path.join(table_dir, "metadata")),
+                  "refs.%s was never written" % name)
+            report.append(verify_ref_table(name, table_dir, con))
+            print("ok   refs.%s" % name)
+        except Failure as e:
+            failures.append(str(e))
+            print("FAIL refs.%s: %s" % (name, e))
+        except Exception as e:
+            failures.append("refs.%s: %s" % (name, e))
+            print("FAIL refs.%s: %s: %s" % (name, type(e).__name__, e))
+
     if do_append and not failures:
         # PyIceberg must still be able to *write* to a table we deleted from.
         for name in ("mor_unpartitioned_v2", "cow_unpartitioned_v2"):
@@ -1803,6 +2064,19 @@ def main():
             except Exception as e:
                 failures.append("pyiceberg append to %s: %s" % (name, e))
                 print("FAIL pyiceberg append to %s: %s" % (name, e))
+        # PyIceberg's refs, read by us. v2 only: PyIceberg cannot write v3.
+        if mojo_cli is None:
+            failures.append("pyiceberg refs: no --mojo-cli to read them with")
+        else:
+            try:
+                facts = pyiceberg_refs_then_mojo(
+                    os.path.join(refns, "refs_v2"), mojo_cli)
+                print("ok   pyiceberg refs on refs.refs_v2 read back here: %s"
+                      % ", ".join(facts["pyiceberg_refs"]))
+                report.append(facts)
+            except Exception as e:
+                failures.append("pyiceberg refs: %s" % e)
+                print("FAIL pyiceberg refs: %s: %s" % (type(e).__name__, e))
 
     with open(os.path.join(warehouse, "verify_report.json"), "w") as fh:
         json.dump({"tables": report, "failures": failures}, fh, indent=1)

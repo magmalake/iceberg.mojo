@@ -50,11 +50,19 @@ from ..metadata_log import (
 from ..read import ScanOptions
 from ..io import FileIO, basename, dirname, join_path
 from ..json import substr
+from ..manage_snapshots import (
+    ManageSnapshots,
+    branch_state,
+    onto_branch,
+    prepare_ref_update,
+)
 from ..manifest import DataFile
 from ..metadata import (
     INITIAL_SORT_ORDER_ID,
     INITIAL_SPEC_ID,
+    MAIN_BRANCH,
     SUPPORTED_FORMAT_VERSION,
+    SnapshotRef,
     StatisticsFile,
     TableMetadata,
 )
@@ -564,33 +572,50 @@ struct Table(Copyable, Movable):
         """Start a fast-append transaction against this table."""
         return AppendFiles(self.copy())
 
-    def append(mut self, batches: List[RecordBatch]) raises -> Int64:
-        """Write `batches` and commit them as one snapshot. Rows appended."""
+    def append(
+        mut self,
+        batches: List[RecordBatch],
+        branch: String = MAIN_BRANCH,
+    ) raises -> Int64:
+        """Write `batches` and commit them as one snapshot. Rows appended.
+
+        With a `branch` other than `main` the snapshot goes on that branch
+        (created from the current snapshot if it does not exist yet) and
+        `main` does not move; see `iceberg.manage_snapshots`.
+        """
         var tx = self.new_append()
+        tx.to_branch(branch)
         tx.add_batches(batches)
         var n = tx.commit()
         self.refresh()
         return n
 
     def delete_where(
-        mut self, filter_dsl: String, mode: String = String("")
+        mut self,
+        filter_dsl: String,
+        mode: String = String(""),
+        branch: String = MAIN_BRANCH,
     ) raises -> Int64:
         """`DELETE FROM t WHERE <filter>`. Returns the rows removed.
 
         The strategy comes from `write.delete.mode` unless `mode` overrides
         it: `copy-on-write` (the default) rewrites the affected data files,
         `merge-on-read` writes deletion vectors on v3 and position delete
-        files on v2.
+        files on v2. With a `branch` the rows are found, and removed, on
+        that branch's head.
         """
         var attempt = 0
         while True:
-            var scan = self.scan()
+            var state = branch_state(self.metadata, branch)
+            var scan = TableScan(state.copy(), self.io.copy())
             var plans = plan_row_deletes(scan, filter_dsl, ScanOptions())
             var rows = deleted_row_count(plans)
             if rows == 0:
                 return 0
-            var result = prepare_delete_from(
-                self.io, self.metadata, plans, mode
+            var result = onto_branch(
+                prepare_delete_from(self.io, state, plans, mode),
+                self.metadata,
+                branch,
             )
             try:
                 self.commit(result)
@@ -628,17 +653,25 @@ struct Table(Copyable, Movable):
         mut self,
         batches: List[RecordBatch],
         filter_dsl: String = String('["true"]'),
+        branch: String = MAIN_BRANCH,
     ) raises -> Int64:
         """Delete every row the filter matches and add `batches`, in one
-        `overwrite` snapshot. With no filter this replaces the whole table.
-        Returns the rows added."""
+        `overwrite` snapshot. With no filter this replaces the whole table
+        (or `branch`). Returns the rows added."""
         var rows: Int64 = 0
         for k in range(len(batches)):
             rows += Int64(batches[k].num_rows)
         var attempt = 0
         while True:
-            var result = prepare_overwrite(
-                self.io, self.metadata, batches, filter_dsl
+            var result = onto_branch(
+                prepare_overwrite(
+                    self.io,
+                    branch_state(self.metadata, branch),
+                    batches,
+                    filter_dsl,
+                ),
+                self.metadata,
+                branch,
             )
             try:
                 self.commit(result)
@@ -650,16 +683,23 @@ struct Table(Copyable, Movable):
                 self.refresh()
 
     def dynamic_partition_overwrite(
-        mut self, batches: List[RecordBatch]
+        mut self,
+        batches: List[RecordBatch],
+        branch: String = MAIN_BRANCH,
     ) raises -> Int64:
-        """Replace exactly the partitions the new rows land in. Rows added."""
+        """Replace exactly the partitions the new rows land in (on `branch`
+        when it is not `main`). Rows added."""
         var rows: Int64 = 0
         for k in range(len(batches)):
             rows += Int64(batches[k].num_rows)
         var attempt = 0
         while True:
-            var result = prepare_dynamic_partition_overwrite(
-                self.io, self.metadata, batches
+            var result = onto_branch(
+                prepare_dynamic_partition_overwrite(
+                    self.io, branch_state(self.metadata, branch), batches
+                ),
+                self.metadata,
+                branch,
             )
             try:
                 self.commit(result)
@@ -797,6 +837,32 @@ struct Table(Copyable, Movable):
                 continue
             return c.spec.copy()
 
+    def manage_snapshots(
+        mut self, update: ManageSnapshots
+    ) raises -> List[SnapshotRef]:
+        """Commit branch and tag changes; returns the table's refs after.
+
+        One new metadata file with the refs changed (and, if `main` moved,
+        the current snapshot with it). A concurrent commit makes this reload
+        and apply the same changes to the refs that are there then, refusing
+        them if they no longer make sense: a ref created meanwhile under the
+        same name, one dropped meanwhile, a fast-forward no longer possible.
+        """
+        var attempt = 0
+        while True:
+            var c = prepare_ref_update(self.metadata, update)
+            if not c.changed():
+                return c.metadata.refs.copy()
+            try:
+                self.commit_metadata(c.metadata.copy())
+            except e:
+                attempt += 1
+                if attempt > 4:
+                    raise e
+                self.refresh()
+                continue
+            return c.metadata.refs.copy()
+
     def commit(mut self, result: AppendResult) raises:
         """Persist a prepared commit as a new `<V>-<uuid>.metadata.json`."""
         self.commit_metadata(result.metadata.copy())
@@ -927,18 +993,28 @@ struct AppendFiles(Movable):
     var retries: Int
     """How many times to reload and retry when another writer got there first.
     """
+    var branch: String
+    """The branch the snapshot goes on; `main` unless `to_branch` says."""
 
     def __init__(out self, var table: Table):
         self.table = table^
         self.batches = []
         self.files = []
         self.retries = 4
+        self.branch = MAIN_BRANCH
 
     def __init__(out self, *, deinit move: Self):
         self.table = move.table^
         self.batches = move.batches^
         self.files = move.files^
         self.retries = move.retries
+        self.branch = move.branch^
+
+    def to_branch(mut self, var branch: String):
+        """Commit to `branch` rather than `main` (Java's `toBranch`): its
+        head is the parent, and a branch that does not exist yet is created
+        from the current snapshot. A tag is refused at commit."""
+        self.branch = branch^
 
     def add(mut self, batch: RecordBatch):
         self.batches.append(batch.copy())
@@ -955,6 +1031,8 @@ struct AppendFiles(Movable):
     def commit(mut self) raises -> Int64:
         """Write the data files, then commit, reloading and retrying if
         another writer committed in between. Returns the rows appended."""
+        # A tag is refused before anything is written.
+        _ = branch_state(self.table.metadata, self.branch)
         var options = WriteOptions.from_properties(
             self.table.metadata.properties
         )
@@ -980,12 +1058,16 @@ struct AppendFiles(Movable):
             rows += written[k].record_count
         var attempt = 0
         while True:
-            var result = prepare_append(
-                self.table.io,
+            var result = onto_branch(
+                prepare_append(
+                    self.table.io,
+                    branch_state(self.table.metadata, self.branch),
+                    written.copy(),
+                    Dict[String, String](),
+                    spec_id,
+                ),
                 self.table.metadata,
-                written.copy(),
-                Dict[String, String](),
-                spec_id,
+                self.branch,
             )
             try:
                 self.table.commit(result)
