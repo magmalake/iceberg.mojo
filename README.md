@@ -178,6 +178,7 @@ self-checked — the expected values come from them, never from this code. See
 | **(x′)** Nested columns **we write** — rows, and per-leaf metrics | PyIceberg **and** DuckDB, against the JSON the writer was fed | ✅ **4 / 4 tables** (v2, v3, `identity(addr.city)`, `bucket[4](addr.zip)`), 12 rows each, cell-exact both ways; `value_counts` and `null_value_counts` for all **8 nested leaves** equal to the level records the rows imply |
 | **(x″)** Delete and overwrite on a nested table | itself, cell by cell, before and after | ✅ a v3 **deletion vector** and a **copy-on-write rewrite** over struct + list + map columns leave every surviving row byte-identical; `overwrite`, `identity(addr.city)` and `bucket[4](addr.zip)` all round-trip |
 | **(y)** A nested scan over the **Arrow C Data Interface** | `pyarrow.Array._import_from_c` | ✅ **20 columns** across 4 tables imported into pyarrow and equal to PyIceberg's own read — structs, lists and maps with their children |
+| **(z)** Metadata tables — `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests`, `files` | PyIceberg `table.inspect` | ✅ **72 / 72** (12 tables × 6), column by column: name, Arrow type, nullability and every cell |
 | **(x)** `expire_snapshots` | itself, file by file | ✅ a dry run that touches nothing and never names a live file; an expiry that removes exactly what a copy-on-write delete orphaned; `keep_last` and an age cut; a superseded Puffin file removed while the live one stays |
 | Tests | | **248 passing**, 0 skipped, on the pinned Mojo nightly (1.3.0.dev2026120205); the SQL-catalog tests run twice, on sqlite and on PostgreSQL |
 | CI | | 3 jobs: tests × {ubuntu, macOS}, each running the REST mock and MinIO, plus a write-interop job running PyIceberg and DuckDB against **36 tables** we wrote and importing a nested scan into pyarrow |
@@ -533,6 +534,33 @@ compression the format defines. `add_deletion_vector` writes a
 `deletion-vector-v1` blob the one way the spec allows: never compressed,
 `snapshot-id` and `sequence-number` both -1, empty `fields`, and the
 `referenced-data-file` and `cardinality` properties a reader needs.
+
+### Metadata tables
+
+`iceberg.inspect` gives a table's own metadata as Arrow `RecordBatch`es, the
+same views as Java's metadata tables and PyIceberg's `table.inspect`, with
+their column names and Arrow types — so one goes out over the C Data
+Interface like a scan does:
+
+| `metadata_table(name, …)` | One row per |
+|---|---|
+| `snapshots` | snapshot: `committed_at`, `snapshot_id`, `parent_id`, `operation`, `manifest_list`, `summary` |
+| `history` | `snapshot-log` entry, with `is_current_ancestor` |
+| `refs` | branch or tag, with its retention settings |
+| `metadata_log_entries` | previous metadata file, plus the current one, with the snapshot current at the time |
+| `manifests` | manifest of the current snapshot, with `partition_summaries` bounds as human-readable strings |
+| `files` | live data or delete file of the current snapshot, with its metrics maps |
+
+`files.partition` is the union of every partition spec the table has had,
+ordered by partition field id, as in Java and PyIceberg. PyIceberg's
+`readable_metrics` column is not produced yet.
+
+```mojo
+from iceberg.inspect import batch_json, metadata_table
+
+var files = metadata_table("files", t.metadata, t.io, t.metadata_location)
+print(batch_json(files))
+```
 
 ### Everything under it
 
@@ -1166,6 +1194,7 @@ pixi run verify-pg-catalog  # the same, over PostgreSQL
 | `iceberg.maintain` | `expire_snapshots`, `expire_with_policy`, `ExpirePolicy`, `plan_expiry`, `delete_expired_files`, `ExpireResult` |
 | `iceberg.metadata_log` | `trim_metadata_log`, `write.metadata.previous-versions-max`, `write.metadata.delete-after-commit.enabled` |
 | `iceberg.scan` | `TableScan`, `FileScanTask`, `BatchReader` — `plan_files`, `plan_files_with`, `to_table`, `to_batches`, `to_batch_reader`, `count` |
+| `iceberg.inspect` | `metadata_table` — `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests`, `files` as Arrow batches; `batch_json` |
 | `iceberg.io` | `FileIO` over local, S3, GCS, Azure and HTTP |
 | `iceberg.catalog.filesystem` | `Table`, `AppendFiles`, `FilesystemCatalog` |
 | `iceberg.catalog.rest` | `RestCatalog`, `RestCatalogConfig`, `LoadTableResult` |
@@ -1332,7 +1361,11 @@ iceberg-mojo schema    <table>
 iceberg-mojo snapshots <table>
 iceberg-mojo files     <table> [options]
 iceberg-mojo cat       <table> [options]
+iceberg-mojo inspect   <table> <name> [--schema]
 ```
+
+`inspect` prints a [metadata table](#metadata-tables) as JSON rows, or its
+columns and Arrow types with `--schema`.
 
 `<table>` is a `metadata.json`, a table directory, a `file://` or `s3://` URI,
 or — with `--rest URL --table NS.NAME` — a table in a REST catalog, or —

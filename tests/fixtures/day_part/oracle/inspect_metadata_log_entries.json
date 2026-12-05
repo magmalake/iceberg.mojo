@@ -1,0 +1,61 @@
+{
+ "table": "day_part",
+ "name": "metadata_log_entries",
+ "columns": [
+  {
+   "name": "timestamp",
+   "type": "timestamp[ms]",
+   "nullable": false,
+   "cells": [
+    "1788037649108",
+    "1788037649134",
+    "1788037649160",
+    "1788037649184"
+   ]
+  },
+  {
+   "name": "file",
+   "type": "string",
+   "nullable": false,
+   "cells": [
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/day_part/metadata/00000-3f56d77c-782a-490f-84b4-23fcc4ff4bfc.metadata.json\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/day_part/metadata/00001-ae2e53e7-c9f4-4da6-848a-2015e5a5ae37.metadata.json\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/day_part/metadata/00002-3f9650fc-0da2-4716-b313-c727267ce36c.metadata.json\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/day_part/metadata/00003-a2d2b7ac-37a9-48dc-9309-78d9598e8c68.metadata.json\""
+   ]
+  },
+  {
+   "name": "latest_snapshot_id",
+   "type": "int64",
+   "nullable": true,
+   "cells": [
+    "null",
+    "5504933692900022156",
+    "8450308910521690430",
+    "3467175167895616285"
+   ]
+  },
+  {
+   "name": "latest_schema_id",
+   "type": "int32",
+   "nullable": true,
+   "cells": [
+    "null",
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "latest_sequence_number",
+   "type": "int64",
+   "nullable": true,
+   "cells": [
+    "null",
+    "1",
+    "2",
+    "3"
+   ]
+  }
+ ]
+}

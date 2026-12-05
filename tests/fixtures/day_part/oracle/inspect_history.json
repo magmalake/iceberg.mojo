@@ -1,0 +1,46 @@
+{
+ "table": "day_part",
+ "name": "history",
+ "columns": [
+  {
+   "name": "made_current_at",
+   "type": "timestamp[ms]",
+   "nullable": false,
+   "cells": [
+    "1788037649134",
+    "1788037649160",
+    "1788037649184"
+   ]
+  },
+  {
+   "name": "snapshot_id",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "5504933692900022156",
+    "8450308910521690430",
+    "3467175167895616285"
+   ]
+  },
+  {
+   "name": "parent_id",
+   "type": "int64",
+   "nullable": true,
+   "cells": [
+    "null",
+    "5504933692900022156",
+    "8450308910521690430"
+   ]
+  },
+  {
+   "name": "is_current_ancestor",
+   "type": "bool",
+   "nullable": false,
+   "cells": [
+    "true",
+    "true",
+    "true"
+   ]
+  }
+ ]
+}

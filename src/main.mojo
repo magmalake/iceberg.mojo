@@ -12,9 +12,14 @@
                                                        [--filter DSL]
                                                        [--select a,b,c]
                                                        [--rebase FROM=TO]
+    iceberg-mojo inspect   <metadata.json | table-dir> <name> [--schema]
 
 `files` prints the plan-files JSON, which is the same shape iceberg-rs.mojo's
 `ib_scan_plan_files_json` emits, so the two can be diffed directly.
+
+`inspect` prints one of the metadata tables (`snapshots`, `history`, `refs`,
+`metadata_log_entries`, `manifests`, `files`) as JSON rows, or with
+`--schema` its column names and Arrow types. See iceberg/inspect.mojo.
 
 `cat` reads the rows themselves — deletes applied, filter evaluated,
 projection resolved by field id — and prints them as CSV or JSON.
@@ -38,6 +43,7 @@ from std.sys import argv
 from iceberg.catalog.filesystem import Table
 from iceberg.catalog.rest import RestCatalog, RestCatalogConfig
 from iceberg.catalog.sql import SqlCatalog
+from iceberg.inspect import batch_json, batch_schema, metadata_table
 from iceberg.io import FileIO
 from iceberg.json import substr
 from iceberg.read import ScanOptions
@@ -53,6 +59,9 @@ comptime USAGE = String(
     "  iceberg-mojo files     <table> [options]\n"
     "  iceberg-mojo cat       <table> [options]\n"
     "  iceberg-mojo count     <table> [options]\n"
+    "  iceberg-mojo inspect   <table> <name> [--schema]\n"
+    "                         name: snapshots, history, refs,\n"
+    "                         metadata_log_entries, manifests, files\n"
     "\n"
     "<table> is a metadata.json, a table directory, a file:// or s3:// URI,\n"
     "or — with --rest and --table — a table in a REST catalog.\n"
@@ -110,6 +119,17 @@ def main() raises:
     if len(args) > 2 and not String(args[2]).startswith("--"):
         location = String(args[2])
         first_option = 3
+    # `inspect <table> <name>`: the metadata table's name comes before the
+    # options.
+    var inspect_name = String("")
+    if (
+        command == "inspect"
+        and len(args) > first_option
+        and not String(args[first_option]).startswith("--")
+    ):
+        inspect_name = String(args[first_option])
+        first_option += 1
+    var schema_only = False
 
     var io = FileIO.local()
     var filter_dsl = String('["true"]')
@@ -193,6 +213,9 @@ def main() raises:
                 k += 2
             case "--no-vend":
                 vend = False
+                k += 1
+            case "--schema":
+                schema_only = True
                 k += 1
             case _:
                 raise Error("unknown option '" + a + "'")
@@ -300,6 +323,16 @@ def main() raises:
         elif has_as_of:
             scan = scan.as_of(as_of)
         print(scan.plan_files_json())
+    elif command == "inspect":
+        if inspect_name == "":
+            raise Error("inspect needs a metadata table name")
+        var batch = metadata_table(
+            inspect_name, m, table.io, table.metadata_location
+        )
+        if schema_only:
+            print(batch_schema(batch), end="")
+        else:
+            print(batch_json(batch))
     else:
         print(USAGE)
         raise Error("unknown command '" + command + "'")

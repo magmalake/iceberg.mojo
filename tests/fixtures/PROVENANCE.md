@@ -96,6 +96,7 @@ tests/fixtures/
       rows_duckdb.json            DuckDB rows, unfiltered
       rows_duckdb_<k>.json        DuckDB rows for filter k (nested tables)
       rows_project_<k>.json       PyIceberg rows for a sub-field projection
+      inspect_<name>.json         PyIceberg `table.inspect.<name>()`, per column
   deletes_v2/oracle_delete_report.json
 ```
 
@@ -126,6 +127,13 @@ sorted by `data_file`, with `delete_files` sorted — diffable as text.
   `tools/oracle_pyiceberg.py`, which opens
   `StaticTable.from_metadata(<the fixture copy of the current metadata>)` and
   runs `table.scan(row_filter=...).plan_files()`.
+* **All 12 tables** get `oracle/inspect_<name>.json` for the six metadata
+  tables (`snapshots`, `history`, `refs`, `metadata_log_entries`,
+  `manifests`, `files`) from `tools/oracle_inspect.py`, which opens the
+  current metadata at its original warehouse location through a FileIO that
+  redirects that prefix here, and records each column's name, `str()` of its
+  pyarrow type, nullability and every cell as compact JSON.
+  `readable_metrics` is left out of `files`.
 * **`transform_vectors.json`** comes from `tools/gen_transform_vectors.py`,
   driving PyIceberg's `pyiceberg.transforms` directly (252 vectors).
 

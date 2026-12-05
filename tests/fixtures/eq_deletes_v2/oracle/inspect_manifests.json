@@ -1,0 +1,126 @@
+{
+ "table": "eq_deletes_v2",
+ "name": "manifests",
+ "columns": [
+  {
+   "name": "content",
+   "type": "int8",
+   "nullable": false,
+   "cells": [
+    "1",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "path",
+   "type": "string",
+   "nullable": false,
+   "cells": [
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/eq_deletes_v2/metadata/345fad0d-3cc7-42c5-8130-8f37862e724f-m0.avro\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/eq_deletes_v2/metadata/70d8a9f6-24e6-44af-8640-704580391caf-m0.avro\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/eq_deletes_v2/metadata/82fa95d2-d873-411c-96ca-ac77986a4078-m0.avro\""
+   ]
+  },
+  {
+   "name": "length",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "4688",
+    "4544",
+    "4549"
+   ]
+  },
+  {
+   "name": "partition_spec_id",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "added_snapshot_id",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "7283329263027707887",
+    "1695409383627979191",
+    "3433873339361985149"
+   ]
+  },
+  {
+   "name": "added_data_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "1",
+    "1"
+   ]
+  },
+  {
+   "name": "existing_data_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "deleted_data_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "added_delete_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "2",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "existing_delete_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "deleted_delete_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "partition_summaries",
+   "type": "list<item: struct<contains_null: bool not null, contains_nan: bool, lower_bound: string, upper_bound: string>>",
+   "nullable": false,
+   "cells": [
+    "[]",
+    "[]",
+    "[]"
+   ]
+  }
+ ]
+}

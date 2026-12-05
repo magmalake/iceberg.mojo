@@ -1,0 +1,60 @@
+{
+ "table": "nested_part_v2",
+ "name": "snapshots",
+ "columns": [
+  {
+   "name": "committed_at",
+   "type": "timestamp[ms]",
+   "nullable": false,
+   "cells": [
+    "1788109616383",
+    "1788109616389"
+   ]
+  },
+  {
+   "name": "snapshot_id",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "1049716157472046928",
+    "342378342637413613"
+   ]
+  },
+  {
+   "name": "parent_id",
+   "type": "int64",
+   "nullable": true,
+   "cells": [
+    "null",
+    "1049716157472046928"
+   ]
+  },
+  {
+   "name": "operation",
+   "type": "string",
+   "nullable": true,
+   "cells": [
+    "\"append\"",
+    "\"append\""
+   ]
+  },
+  {
+   "name": "manifest_list",
+   "type": "string",
+   "nullable": false,
+   "cells": [
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/nested_part_v2/metadata/snap-1049716157472046928-0-2f1e9dca-9435-48e4-b3f0-e9a8ad952acc.avro\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/nested_part_v2/metadata/snap-342378342637413613-0-0678753a-1107-424e-895b-b89d8ba72ef4.avro\""
+   ]
+  },
+  {
+   "name": "summary",
+   "type": "map<string, string>",
+   "nullable": true,
+   "cells": [
+    "[[\"added-files-size\",\"5719\"],[\"added-data-files\",\"3\"],[\"added-records\",\"4\"],[\"changed-partition-count\",\"3\"],[\"total-data-files\",\"3\"],[\"total-delete-files\",\"0\"],[\"total-records\",\"4\"],[\"total-files-size\",\"5719\"],[\"total-position-deletes\",\"0\"],[\"total-equality-deletes\",\"0\"]]",
+    "[[\"added-files-size\",\"7558\"],[\"added-data-files\",\"4\"],[\"added-records\",\"4\"],[\"changed-partition-count\",\"4\"],[\"total-data-files\",\"7\"],[\"total-delete-files\",\"0\"],[\"total-records\",\"8\"],[\"total-files-size\",\"13277\"],[\"total-position-deletes\",\"0\"],[\"total-equality-deletes\",\"0\"]]"
+   ]
+  }
+ ]
+}

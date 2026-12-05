@@ -10,6 +10,10 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+### Added
+
+- Metadata tables `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests` and `files` as Arrow batches (`iceberg.inspect`), and `iceberg-mojo inspect <table> <name>` (#121).
+
 ## [0.13.3] - 2026-12-02
 
 ### Changed

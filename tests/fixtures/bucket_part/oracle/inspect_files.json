@@ -1,0 +1,227 @@
+{
+ "table": "bucket_part",
+ "name": "files",
+ "columns": [
+  {
+   "name": "content",
+   "type": "int8",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "file_path",
+   "type": "string",
+   "nullable": false,
+   "cells": [
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/bucket_part/data/id_bucket=3/iceberg-rs-mojo-00000-07b7b9a8-8893-4643-a50f-d7fcd17ab59a.parquet\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/bucket_part/data/id_bucket=0/iceberg-rs-mojo-00001-07b7b9a8-8893-4643-a50f-d7fcd17ab59a.parquet\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/bucket_part/data/id_bucket=2/iceberg-rs-mojo-00000-be6d1933-bcec-46f3-9f5a-6f9377387414.parquet\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/bucket_part/data/id_bucket=3/iceberg-rs-mojo-00001-be6d1933-bcec-46f3-9f5a-6f9377387414.parquet\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/bucket_part/data/id_bucket=3/iceberg-rs-mojo-00000-4c400dd7-3f93-4a78-a819-ebf49d9edf19.parquet\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/bucket_part/data/id_bucket=1/iceberg-rs-mojo-00001-4c400dd7-3f93-4a78-a819-ebf49d9edf19.parquet\""
+   ]
+  },
+  {
+   "name": "file_format",
+   "type": "dictionary<values=string, indices=int32, ordered=0>",
+   "nullable": false,
+   "cells": [
+    "\"PARQUET\"",
+    "\"PARQUET\"",
+    "\"PARQUET\"",
+    "\"PARQUET\"",
+    "\"PARQUET\"",
+    "\"PARQUET\""
+   ]
+  },
+  {
+   "name": "spec_id",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "partition",
+   "type": "struct<id_bucket: int32>",
+   "nullable": false,
+   "cells": [
+    "{\"id_bucket\":3}",
+    "{\"id_bucket\":0}",
+    "{\"id_bucket\":2}",
+    "{\"id_bucket\":3}",
+    "{\"id_bucket\":3}",
+    "{\"id_bucket\":1}"
+   ]
+  },
+  {
+   "name": "record_count",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "1",
+    "2",
+    "1",
+    "1",
+    "1",
+    "1"
+   ]
+  },
+  {
+   "name": "file_size_in_bytes",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "2248",
+    "2278",
+    "2248",
+    "2258",
+    "2193",
+    "2248"
+   ]
+  },
+  {
+   "name": "column_sizes",
+   "type": "map<int32, int64>",
+   "nullable": true,
+   "cells": [
+    "[[3,47],[5,24],[6,43],[4,47],[1,41],[2,39]]",
+    "[[6,48],[3,47],[2,46],[1,50],[5,24],[4,56]]",
+    "[[3,47],[5,24],[1,41],[2,39],[6,43],[4,47]]",
+    "[[2,41],[3,47],[5,24],[6,43],[1,41],[4,47]]",
+    "[[2,41],[4,47],[1,41],[3,38],[5,24],[6,43]]",
+    "[[6,43],[5,24],[4,47],[2,39],[3,47],[1,41]]"
+   ]
+  },
+  {
+   "name": "value_counts",
+   "type": "map<int32, int64>",
+   "nullable": true,
+   "cells": [
+    "[[4,1],[1,1],[6,1],[5,1],[2,1],[3,1]]",
+    "[[2,2],[3,2],[6,2],[4,2],[1,2],[5,2]]",
+    "[[2,1],[5,1],[6,1],[1,1],[4,1],[3,1]]",
+    "[[1,1],[3,1],[4,1],[6,1],[5,1],[2,1]]",
+    "[[1,1],[4,1],[5,1],[6,1],[3,1],[2,1]]",
+    "[[1,1],[2,1],[4,1],[3,1],[6,1],[5,1]]"
+   ]
+  },
+  {
+   "name": "null_value_counts",
+   "type": "map<int32, int64>",
+   "nullable": true,
+   "cells": [
+    "[[5,0],[1,0],[3,0],[4,0],[2,0],[6,0]]",
+    "[[2,0],[4,0],[5,0],[1,0],[3,1],[6,0]]",
+    "[[4,0],[3,0],[2,0],[5,0],[1,0],[6,0]]",
+    "[[6,0],[3,0],[1,0],[2,0],[4,0],[5,0]]",
+    "[[1,0],[2,0],[4,0],[6,0],[5,0],[3,1]]",
+    "[[2,0],[3,0],[5,0],[6,0],[1,0],[4,0]]"
+   ]
+  },
+  {
+   "name": "nan_value_counts",
+   "type": "map<int32, int64>",
+   "nullable": true,
+   "cells": [
+    "[[3,0]]",
+    "[[3,0]]",
+    "[[3,0]]",
+    "[[3,0]]",
+    "[[3,0]]",
+    "[[3,0]]"
+   ]
+  },
+  {
+   "name": "lower_bounds",
+   "type": "map<int32, binary>",
+   "nullable": true,
+   "cells": [
+    "[[5,\"01\"],[6,\"1e000000\"],[2,\"6575\"],[3,\"0000000000000c40\"],[1,\"0300000000000000\"],[4,\"009059c2430a0600\"]]",
+    "[[6,\"0a000000\"],[3,\"000000000000f83f\"],[4,\"0020bf77110a0600\"],[2,\"6575\"],[1,\"0100000000000000\"],[5,\"00\"]]",
+    "[[2,\"7573\"],[5,\"00\"],[6,\"28000000\"],[4,\"004045d14d0a0600\"],[1,\"0400000000000000\"],[3,\"0000000000001240\"]]",
+    "[[6,\"32000000\"],[5,\"01\"],[4,\"00800c73670b0600\"],[3,\"0000000000001640\"],[1,\"0500000000000000\"],[2,\"61706163\"]]",
+    "[[5,\"00\"],[4,\"0020bf77110a0600\"],[2,\"61706163\"],[1,\"0700000000000000\"],[6,\"46000000\"]]",
+    "[[2,\"6575\"],[3,\"0000000000001a40\"],[6,\"3c000000\"],[5,\"01\"],[4,\"00202110d70d0600\"],[1,\"0600000000000000\"]]"
+   ]
+  },
+  {
+   "name": "upper_bounds",
+   "type": "map<int32, binary>",
+   "nullable": true,
+   "cells": [
+    "[[5,\"01\"],[6,\"1e000000\"],[3,\"0000000000000c40\"],[2,\"6575\"],[4,\"009059c2430a0600\"],[1,\"0300000000000000\"]]",
+    "[[2,\"7573\"],[1,\"0200000000000000\"],[4,\"00809695250a0600\"],[6,\"14000000\"],[5,\"01\"],[3,\"000000000000f83f\"]]",
+    "[[2,\"7573\"],[3,\"0000000000001240\"],[4,\"004045d14d0a0600\"],[1,\"0400000000000000\"],[5,\"00\"],[6,\"28000000\"]]",
+    "[[1,\"0500000000000000\"],[2,\"61706163\"],[4,\"00800c73670b0600\"],[3,\"0000000000001640\"],[5,\"01\"],[6,\"32000000\"]]",
+    "[[1,\"0700000000000000\"],[2,\"61706163\"],[5,\"00\"],[4,\"0020bf77110a0600\"],[6,\"46000000\"]]",
+    "[[1,\"0600000000000000\"],[3,\"0000000000001a40\"],[2,\"6575\"],[5,\"01\"],[6,\"3c000000\"],[4,\"00202110d70d0600\"]]"
+   ]
+  },
+  {
+   "name": "key_metadata",
+   "type": "binary",
+   "nullable": true,
+   "cells": [
+    "null",
+    "null",
+    "null",
+    "null",
+    "null",
+    "null"
+   ]
+  },
+  {
+   "name": "split_offsets",
+   "type": "list<item: int64>",
+   "nullable": true,
+   "cells": [
+    "[4]",
+    "[4]",
+    "[4]",
+    "[4]",
+    "[4]",
+    "[4]"
+   ]
+  },
+  {
+   "name": "equality_ids",
+   "type": "list<item: int32>",
+   "nullable": true,
+   "cells": [
+    "null",
+    "null",
+    "null",
+    "null",
+    "null",
+    "null"
+   ]
+  },
+  {
+   "name": "sort_order_id",
+   "type": "int32",
+   "nullable": true,
+   "cells": [
+    "null",
+    "null",
+    "null",
+    "null",
+    "null",
+    "null"
+   ]
+  }
+ ]
+}
