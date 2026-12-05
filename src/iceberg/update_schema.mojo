@@ -1,8 +1,10 @@
-"""Schema evolution: add, rename, widen, delete and move columns, and make
-them optional.
+"""Schema evolution: add, rename, widen, delete and move columns, make them
+optional, and set their defaults.
 
     var u = UpdateSchema()
     u.add_column("note", "string")
+    u.add_column("qty", "int", required=True, default=Datum.int_(1))  # v3
+    u.set_column_default("note", Datum.string_("n/a"))                # v3
     u.add_nested_column("addr", "zip", "int")
     u.rename_column("amount", "total")
     u.make_column_optional("region")
@@ -31,15 +33,23 @@ What it produces is what the spec asks for:
 
 Nothing here rewrites a data file. A file written before a column existed has
 no column with that id, and the reader's projection by field id already
-produces null for it; a widened column is read at the file's width and cast.
+produces its `initial-default` for it, else null; a widened column is read at
+the file's width and cast.
 A deleted column is simply not projected any more, and a moved one is
 projected in its new place: field ids never change, and a deleted column's id
 is never handed out again (`last-column-id` does not go down).
 
-**Only compatible changes.** An added column is optional — rows already in the
-table have no value for it, and there is no `initial-default` support on the
-write side. Type changes are the spec's promotions only: `int`→`long`,
-`float`→`double`, and `decimal(P, S)`→`decimal(P', S)` with `P' > P`. Columns
+**Only compatible changes.** An added column is optional unless it has a
+default: rows already in the table have no value for it, so a required column
+needs one. A default (format v3 only) sets both the column's `initial-default`
+— what rows written before it existed read — and its `write-default` — what an
+append writes when a batch leaves the column out. `set_column_default` changes
+the `write-default` alone: the `initial-default` never changes once set.
+Defaults are primitive values, stored in the spec's JSON single-value form; a
+struct, list or map default is refused, as are defaults for `unknown`,
+`variant`, `geometry` and `geography`, which the spec says must be null.
+Type changes are the spec's promotions only: `int`→`long`, `float`→`double`,
+and `decimal(P, S)`→`decimal(P', S)` with `P' > P`. Columns
 `union_by_name` refuses any type difference rather than promoting, so a
 caller handing it a schema always learns about a type change instead of
 having it applied.
@@ -52,7 +62,7 @@ partition spec or sort order uses (checked when the commit is prepared); and
 a move relative to a field of another struct, or to the field itself.
 """
 
-from .json import json_quote, parse_json
+from .json import format_double, json_quote, parse_json
 from .schema import Schema, _copy_type
 from .metadata import MetadataLogEntry, TableMetadata
 from .transforms import T_VOID
@@ -63,14 +73,28 @@ from .types import (
     TK_MAP,
     TK_PRIMITIVE,
     TK_STRUCT,
+    P_BINARY,
+    P_BOOLEAN,
+    P_DATE,
     P_DECIMAL,
     P_DOUBLE,
+    P_FIXED,
     P_FLOAT,
     P_INT,
     P_LONG,
+    P_STRING,
+    P_TIME,
+    P_TIMESTAMP,
+    P_TIMESTAMP_NS,
+    P_TIMESTAMPTZ,
+    P_TIMESTAMPTZ_NS,
     P_UNRECOGNIZED,
+    P_UUID,
+    is_time_like,
+    primitive_name,
 )
 from .util import now_ms
+from .values import Datum, datum_from_json_prim, decimal_text
 
 
 comptime _ADD = 0
@@ -82,9 +106,12 @@ comptime _DELETE = 5
 comptime _MOVE_FIRST = 6
 comptime _MOVE_BEFORE = 7
 comptime _MOVE_AFTER = 8
+comptime _SET_DEFAULT = 9
+
+comptime DEFAULTS_MIN_FORMAT_VERSION = 3
+"""Column defaults arrived in format v3, as Java's `Schema` says."""
 
 
-@fieldwise_init
 struct _SchemaOp(Copyable, Movable):
     var kind: Int
     var path: String
@@ -97,6 +124,30 @@ struct _SchemaOp(Copyable, Movable):
     """An add's or a promotion's type as Iceberg JSON, or a union's schema."""
     var doc: String
     var has_doc: Bool
+    var required: Bool
+    """An add: the new field is required."""
+    var value: Datum
+    """An add's default, or the new `write-default`; invalid for none."""
+
+    def __init__(
+        out self,
+        kind: Int,
+        path: String,
+        name: String,
+        text: String,
+        doc: String,
+        has_doc: Bool,
+        required: Bool = False,
+        var value: Datum = Datum.none(),
+    ):
+        self.kind = kind
+        self.path = path
+        self.name = name
+        self.text = text
+        self.doc = doc
+        self.has_doc = has_doc
+        self.required = required
+        self.value = value^
 
 
 struct UpdateSchema(Copyable, Defaultable, Movable):
@@ -111,18 +162,30 @@ struct UpdateSchema(Copyable, Defaultable, Movable):
         return len(self.ops) == 0
 
     def add_column(
-        mut self, name: String, type: String, doc: String = String("")
+        mut self,
+        name: String,
+        type: String,
+        doc: String = String(""),
+        required: Bool = False,
+        default: Optional[Datum] = None,
     ) raises:
-        """Add an optional top-level column.
+        """Add a top-level column, optional unless `required`.
 
         `type` is the Iceberg JSON type: a primitive's spelling (`long`,
         `decimal(10, 2)`, quoted or not) or a `struct`/`list`/`map` object.
         Field ids inside a nested type are placeholders; they are replaced by
         fresh ones.
+
+        `default` (format v3 only) becomes both the `initial-default`, which
+        rows already in the table read, and the `write-default`. It must suit
+        the column's type: the same kind of value, an `int` for a `long` or a
+        `float` for a `double`, or a string in the type's JSON single-value
+        form (`"2024-05-01"` for a date, `"14.20"` for a `decimal(9, 2)`). A
+        required column needs one.
         """
         _check_name(name)
         self.ops.append(
-            _SchemaOp(_ADD, String(""), name, _type_text(type), doc, doc != "")
+            _add_op(String(""), name, type, doc, required, default, name)
         )
 
     def add_nested_column(
@@ -131,8 +194,11 @@ struct UpdateSchema(Copyable, Defaultable, Movable):
         name: String,
         type: String,
         doc: String = String(""),
+        required: Bool = False,
+        default: Optional[Datum] = None,
     ) raises:
-        """Add an optional field to the struct at `parent` (`addr`, `a.b`).
+        """Add a field to the struct at `parent` (`addr`, `a.b`), optional
+        unless `required`; `default` as in `add_column`.
 
         A `parent` that is a list adds to its element struct, and a map to its
         value struct, the way Java resolves a parent.
@@ -141,8 +207,35 @@ struct UpdateSchema(Copyable, Defaultable, Movable):
         if parent == "":
             raise Error("iceberg: add_nested_column needs a parent")
         self.ops.append(
-            _SchemaOp(_ADD, parent, name, _type_text(type), doc, doc != "")
+            _add_op(
+                parent, name, type, doc, required, default, parent + "." + name
+            )
         )
+
+    def set_column_default(mut self, path: String, value: Datum):
+        """Change a field's `write-default` — what an append writes when its
+        batch has no value for the field (format v3 only). Its
+        `initial-default` stays as it is. `Datum.none()` clears it, which
+        only an optional field allows: a required field needs a default."""
+        self.ops.append(
+            _SchemaOp(
+                _SET_DEFAULT,
+                path,
+                String(""),
+                String(""),
+                String(""),
+                False,
+                False,
+                value.copy(),
+            )
+        )
+
+    def sets_defaults(self) -> Bool:
+        """Whether any change sets a default, which needs format v3."""
+        for k in range(len(self.ops)):
+            if self.ops[k].kind == _SET_DEFAULT or self.ops[k].value.valid:
+                return True
+        return False
 
     def rename_column(mut self, path: String, new_name: String) raises:
         """Rename a field. Its id, and so every data file, is unaffected."""
@@ -242,6 +335,9 @@ struct UpdateSchema(Copyable, Defaultable, Movable):
                 _apply_promote(s, op)
             elif op.kind == _DELETE:
                 _apply_delete(s, op.path, seen)
+            elif op.kind == _SET_DEFAULT:
+                seen.updated.append(s.flat[_field_at(s, op.path)].id)
+                _apply_set_default(s, op)
             elif op.kind == _UNION:
                 var other = Schema.parse(op.text)
                 _union_struct(s, s.root, "", other, other.root, next_id)
@@ -279,6 +375,15 @@ def prepare_schema_update(
 ) raises -> SchemaCommit:
     """Apply `update` to `metadata`'s current schema and build the metadata a
     commit would write. Nothing is persisted: the caller commits it."""
+    if (
+        metadata.format_version < DEFAULTS_MIN_FORMAT_VERSION
+        and update.sets_defaults()
+    ):
+        raise Error(
+            "iceberg: column defaults need format version 3, and this table"
+            " is v"
+            + String(metadata.format_version)
+        )
     var current = metadata.schema()
     var applied = update.apply(current, metadata.last_column_id)
     var schema = applied[0].copy()
@@ -388,6 +493,28 @@ def _check_name(name: String) raises:
             + "' has a dot in it, which a dotted path could not tell apart"
             " from nesting; add it to its parent with add_nested_column"
         )
+
+
+def _add_op(
+    parent: String,
+    name: String,
+    type: String,
+    doc: String,
+    required: Bool,
+    default: Optional[Datum],
+    label: String,
+) raises -> _SchemaOp:
+    var value = default.value().copy() if default else Datum.none()
+    if required and not value.valid:
+        # Java's words; PyIceberg refuses the same.
+        raise Error(
+            "iceberg: incompatible change: cannot add required column without"
+            " a default value: "
+            + label
+        )
+    return _SchemaOp(
+        _ADD, parent, name, _type_text(type), doc, doc != "", required, value^
+    )
 
 
 def _type_text(type: String) raises -> String:
@@ -512,16 +639,23 @@ def _append_field(
     has_doc: Bool,
     label: String,
     mut next_id: Int,
+    required: Bool = False,
+    default_json: String = String(""),
 ) raises:
     if _field_named(s.store, struct_node, name) >= 0:
         raise Error(
             "iceberg: cannot add '" + label + "': a field with that name exists"
         )
     next_id += 1
-    var f = NestedField.simple(next_id, name, False, type)
+    var f = NestedField.simple(next_id, name, required, type)
     if has_doc:
         f.doc = doc
         f.has_doc = True
+    if default_json != "":
+        f.initial_default = default_json
+        f.has_initial_default = True
+        f.write_default = default_json
+        f.has_write_default = True
     _assign_fresh_ids(s.store, type, next_id)
     s.store.nodes[struct_node].fields.append(f^)
 
@@ -536,7 +670,257 @@ def _apply_add(
     var t = s.store.parse_type(doc, doc.root)
     _check_known(s.store, t)
     var label = op.name if op.path == "" else op.path + "." + op.name
-    _append_field(s, target, op.name, t, op.doc, op.has_doc, label, next_id)
+    var default_json = String("")
+    if op.value.valid:
+        default_json = default_json_for(s.store, t, op.value, label)
+    _append_field(
+        s,
+        target,
+        op.name,
+        t,
+        op.doc,
+        op.has_doc,
+        label,
+        next_id,
+        op.required,
+        default_json,
+    )
+
+
+def _apply_set_default(mut s: Schema, op: _SchemaOp) raises:
+    var k = _field_at(s, op.path)
+    var pos = s.flat[k].child_pos
+    if pos < 0:
+        raise Error(
+            "iceberg: '"
+            + op.path
+            + "' is a list element or a map key or value, which has no"
+            " default of its own"
+        )
+    var owner = _owner_struct(s, k)
+    var ftype = s.store.nodes[owner].fields[pos].type
+    if not op.value.valid:
+        if s.store.nodes[owner].fields[pos].required:
+            # PyIceberg's refusal: a required field must keep a default.
+            raise Error(
+                "iceberg: cannot clear the default of required column '"
+                + op.path
+                + "'"
+            )
+        s.store.nodes[owner].fields[pos].write_default = String("")
+        s.store.nodes[owner].fields[pos].has_write_default = False
+        return
+    var text = default_json_for(s.store, ftype, op.value, op.path)
+    s.store.nodes[owner].fields[pos].write_default = text
+    s.store.nodes[owner].fields[pos].has_write_default = True
+
+
+# ── default values ─────────────────────────────────────────────────────────
+
+
+def default_json_for(
+    store: TypeStore, t: Int, value: Datum, label: String
+) raises -> String:
+    """`value` as a default for a field of type `t`, in the spec's JSON
+    single-value form — what goes into `initial-default` / `write-default`.
+
+    The value is converted to the field's type the way Java's `Literal.to`
+    does where that is lossless: `int` and `long` into each other while in
+    range, `float` to `double` (and back only when exact), an integer into a
+    date, time or timestamp as its raw days or micros (nanos), `fixed` and
+    `binary` into each other at the right length, and a string in the type's
+    JSON form into any primitive. A decimal must have the column's scale
+    (Java's single-value parser insists) and fit its precision. Anything
+    else raises.
+    """
+    ref n = store.nodes[t]
+    if n.kind != TK_PRIMITIVE:
+        raise Error(
+            "iceberg: '"
+            + label
+            + "' is a "
+            + store.type_name(t)
+            + "; only a primitive column takes a default"
+        )
+    var prim = n.prim
+    var tname = store.type_name(t)
+    if not _defaultable(prim):
+        raise Error(
+            "iceberg: '"
+            + label
+            + "' is "
+            + tname
+            + ", and a "
+            + tname
+            + " column must default to null"
+        )
+    var d = value.copy()
+    if d.kind == P_STRING and prim != P_STRING:
+        d = _from_text(n.prim, n.precision, n.scale, n.length, d.s, label)
+    if prim == P_BOOLEAN:
+        if d.kind != P_BOOLEAN:
+            raise _misfit(value, label, tname)
+        return d.to_json()
+    if prim == P_INT or prim == P_LONG:
+        if d.kind != P_INT and d.kind != P_LONG:
+            raise _misfit(value, label, tname)
+        if prim == P_INT and (d.i < -2147483648 or d.i > 2147483647):
+            raise _misfit(value, label, tname)
+        return String(d.i)
+    if prim == P_FLOAT or prim == P_DOUBLE:
+        if d.kind != P_FLOAT and d.kind != P_DOUBLE:
+            raise _misfit(value, label, tname)
+        if d.f != d.f or d.f - d.f != 0.0:
+            # Not finite: JSON has no number for it, and Java's parser takes
+            # numbers only.
+            raise Error(
+                "iceberg: a default for '"
+                + label
+                + "' must be a finite number, not "
+                + d.repr_()
+            )
+        if prim == P_FLOAT:
+            var narrow = Float32(d.f)
+            if d.kind == P_DOUBLE and Float64(narrow) != d.f:
+                raise _misfit(value, label, tname)
+            # The float's own shortest form: `1.1`, not the double nearest it.
+            return String(narrow)
+        return format_double(d.f)
+    if is_time_like(prim):
+        if d.kind == P_INT or d.kind == P_LONG:
+            d = Datum.integral(prim, d.i)
+        if d.kind != prim:
+            raise _misfit(value, label, tname)
+        if prim == P_TIME and (d.i < 0 or d.i >= 86400000000):
+            raise _misfit(value, label, tname)
+        return d.to_json()
+    if prim == P_STRING:
+        if d.kind != P_STRING:
+            raise _misfit(value, label, tname)
+        return d.to_json()
+    if prim == P_UUID:
+        if d.kind != P_UUID or len(d.b) != 16:
+            raise _misfit(value, label, tname)
+        return d.to_json()
+    if prim == P_FIXED or prim == P_BINARY:
+        if d.kind != P_FIXED and d.kind != P_BINARY:
+            raise _misfit(value, label, tname)
+        if prim == P_FIXED and len(d.b) != n.length:
+            raise _misfit(value, label, tname)
+        return Datum.binary_(d.b.copy()).to_json()
+    # A decimal.
+    if d.kind != P_DECIMAL or d.scale != n.scale:
+        raise _misfit(value, label, tname)
+    var text = decimal_text(d.b, d.scale)
+    if _decimal_digits(text) > n.precision:
+        raise _misfit(value, label, tname)
+    return json_quote(text)
+
+
+def _misfit(value: Datum, label: String, tname: String) -> Error:
+    return Error(
+        "iceberg: a "
+        + primitive_name(value.kind)
+        + " default ("
+        + value.repr_()
+        + ") does not fit '"
+        + label
+        + "', which is "
+        + tname
+    )
+
+
+def _defaultable(prim: UInt8) -> Bool:
+    return (
+        prim == P_BOOLEAN
+        or prim == P_INT
+        or prim == P_LONG
+        or prim == P_FLOAT
+        or prim == P_DOUBLE
+        or prim == P_DECIMAL
+        or is_time_like(prim)
+        or prim == P_STRING
+        or prim == P_UUID
+        or prim == P_FIXED
+        or prim == P_BINARY
+    )
+
+
+def _from_text(
+    prim: UInt8,
+    precision: Int,
+    scale: Int,
+    length: Int,
+    text: String,
+    label: String,
+) raises -> Datum:
+    """A string default read as the type's JSON single-value form."""
+    if prim == P_DECIMAL:
+        # Exact: the text's own scale must be the column's, as Java's parser
+        # checks — `datum_from_json_prim` would pad or cut it.
+        var t = String(text.strip())
+        var dot = t.find(".").or_else(-1)
+        var digits_after = 0 if dot < 0 else t.byte_length() - dot - 1
+        if digits_after != scale:
+            raise Error(
+                "iceberg: the default '"
+                + text
+                + "' for '"
+                + label
+                + "' has scale "
+                + String(digits_after)
+                + "; the column's is "
+                + String(scale)
+            )
+    try:
+        # A number or a boolean is its own JSON text; everything else is a
+        # JSON string.
+        var numeric = (
+            prim == P_BOOLEAN
+            or prim == P_INT
+            or prim == P_LONG
+            or prim == P_FLOAT
+            or prim == P_DOUBLE
+        )
+        var doc = parse_json(text if numeric else json_quote(text))
+        # Exactly the JSON kind the spec gives the type: `1.5` is no int.
+        var k = doc.kind(doc.root)
+        if prim == P_BOOLEAN and k != 1:
+            raise Error("not a JSON boolean")
+        if (prim == P_INT or prim == P_LONG) and k != 2:
+            raise Error("not a JSON integer")
+        if (prim == P_FLOAT or prim == P_DOUBLE) and k != 2 and k != 3:
+            raise Error("not a JSON number")
+        return datum_from_json_prim(
+            prim, precision, scale, length, doc, doc.root
+        )
+    except e:
+        raise Error(
+            "iceberg: the default '"
+            + text
+            + "' for '"
+            + label
+            + "' is not a valid "
+            + primitive_name(prim)
+            + ": "
+            + String(e)
+        )
+
+
+def _decimal_digits(text: String) -> Int:
+    """Significant digits of a decimal's text: what its precision counts."""
+    var n = 0
+    var leading = True
+    var b = text.as_bytes()
+    for k in range(len(b)):
+        var c = Int(b[k])
+        if c < 48 or c > 57:
+            continue
+        if leading and c == 48:
+            continue
+        leading = False
+        n += 1
+    return n
 
 
 def _apply_rename(mut s: Schema, op: _SchemaOp) raises:

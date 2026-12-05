@@ -508,6 +508,7 @@ def align_batch(batch: RecordBatch, schema: Schema) raises -> List[ColumnTree]:
                 f.id,
                 not f.required,
                 arena,
+                write=True,
             )
         out.append(ColumnTree(arena^, r))
     return out^
@@ -516,13 +517,9 @@ def align_batch(batch: RecordBatch, schema: Schema) raises -> List[ColumnTree]:
 def _missing_column(
     mut arena: ArrayArena, schema: Schema, f: NestedField, rows: Int
 ) raises -> Int:
-    if f.required:
-        raise Error(
-            "iceberg: the batch has no column for required field '"
-            + f.name
-            + "'"
-        )
-    return default_tree(arena, schema.store, f, rows)
+    """A column the batch leaves out: the field's `write-default` in every
+    row, else null; a required field without one is an error."""
+    return default_tree(arena, schema.store, f, rows, write=True)
 
 
 struct _Aligned(Movable):
@@ -612,6 +609,7 @@ def _align(
                 f.id,
                 not f.required,
                 out.own,
+                write=True,
             )
         )
         out.borrowed.append(False)

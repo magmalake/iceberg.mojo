@@ -22,7 +22,7 @@ merge-on-read with deletion vectors on v3 and position delete files on v2),
 `delete_by_equality`, `overwrite`, `dynamic_partition_overwrite` and
 `expire_snapshots`, each committed optimistically against a filesystem layout
 or a REST catalog — and schema changes (`UpdateSchema`: add, rename, make
-optional, widen, delete, move) through the same commit paths.
+optional, widen, delete, move, set defaults) through the same commit paths.
 """
 
 from iceberg.append import (

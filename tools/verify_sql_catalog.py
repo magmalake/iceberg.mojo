@@ -13,6 +13,11 @@ Two directions, both against the same sqlite file:
    between two appends, and `db.dm`, where we deleted and moved columns at
    the top level and inside a struct. PyIceberg's own `update_schema`, run
    on a copy of the original schema, says what `db.dm`'s schema must be.
+   And `db.defaults` (v3), where we added columns with defaults and then
+   changed two write-defaults: PyIceberg must parse every `initial-default`
+   and `write-default` to the value the spec's JSON form means, read the
+   rows written before the columns existed with the `initial-default`, and
+   the rows we appended without them with the `write-default`.
 
 2. **We read what PyIceberg writes.** PyIceberg creates a namespace and
    table in a second sqlite file with a pyarrow append, and this repo's own
@@ -142,6 +147,7 @@ def direction_one(catalog1_db: str, warehouse1: str):
         "the first snapshot keeps the schema it was written with",
     )
     check_deleted_and_moved(cat)
+    check_defaults(cat)
     cat.close()
 
 
@@ -244,6 +250,80 @@ def check_deleted_and_moved(cat):
         for i in range(4)
     ]
     check(got == want, "the deleted columns' values are all still there")
+
+
+def check_defaults(cat):
+    """`db.defaults`: what each default must be comes from the spec's JSON
+    single-value examples, parsed here with Python's own types, not from
+    anything this repo wrote."""
+    import struct
+    import uuid
+    from datetime import date, datetime, time, timezone
+    from decimal import Decimal
+
+    def f32(x):
+        return struct.unpack("<f", struct.pack("<f", x))[0]
+
+    initial = {
+        "d_bool": True,
+        "d_int": 34,
+        "d_long": -5,
+        "d_float": 1.1,
+        "d_double": 0.1,
+        "d_decimal": Decimal("14.20"),
+        "d_date": date(2017, 11, 16),
+        "d_time": time(22, 31, 8, 123456),
+        "d_ts": datetime(2017, 11, 16, 22, 31, 8, 123456),
+        "d_tstz": datetime(2017, 11, 16, 22, 31, 8, 123456, tzinfo=timezone.utc),
+        "d_string": "iceberg",
+        "d_uuid": uuid.UUID("f79c3e09-677c-4bbd-a479-3f349cb785e7"),
+        "d_fixed": bytes.fromhex("000102ff"),
+        "d_binary": bytes.fromhex("0000ff"),
+    }
+    write = dict(initial, d_string="later", d_int=35)
+    required = {"d_int", "d_string"}
+
+    t = cat.load_table("db.defaults")
+    check(t.metadata.format_version == 3, "db.defaults is a v3 table")
+    fields = {f.name: f for f in t.schema().fields}
+    for name, want in initial.items():
+        f = fields[name]
+        check(
+            f.initial_default == want and type(f.initial_default) is type(want),
+            f"PyIceberg parses {name}'s initial-default as {want!r}"
+            f" (got {f.initial_default!r})",
+        )
+        check(
+            f.write_default == write[name],
+            f"PyIceberg parses {name}'s write-default as {write[name]!r}"
+            f" (got {f.write_default!r})",
+        )
+        check(f.required == (name in required), f"{name} is required: {f.required}")
+    alt = t.schema().find_field("geo.alt")
+    check(
+        alt.initial_default == 0.5 and alt.write_default == 0.5,
+        "PyIceberg parses geo.alt's defaults as 0.5",
+    )
+
+    rows = sorted(t.scan().to_arrow().to_pylist(), key=lambda r: r["id"])
+    check([r["id"] for r in rows] == [0, 1, 2, 3, 4], "all five rows read")
+    for r in rows:
+        want = initial if r["id"] < 3 else write
+        which = "initial-default" if r["id"] < 3 else "write-default"
+        for name, value in want.items():
+            if name == "d_float":
+                value = f32(value)
+            if name == "d_uuid" and not isinstance(r[name], uuid.UUID):
+                value = value.bytes
+            check(
+                r[name] == value,
+                f"row {r['id']}: {name} reads its {which} {value!r}"
+                f" (got {r[name]!r})",
+            )
+        check(
+            r["geo"] == {"lat": float(r["id"]), "alt": 0.5},
+            f"row {r['id']}: geo.alt reads 0.5 ({r['geo']!r})",
+        )
 
 
 def direction_two(catalog2_db: str, warehouse2: str, iceberg_mojo_bin: str):

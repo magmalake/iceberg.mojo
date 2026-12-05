@@ -345,7 +345,11 @@ def null_tree(
 
 
 def default_tree(
-    mut dst: ArrayArena, store: TypeStore, f: NestedField, n: Int
+    mut dst: ArrayArena,
+    store: TypeStore,
+    f: NestedField,
+    n: Int,
+    write: Bool = False,
 ) raises -> Int:
     """A column a data file does not have: its `initial-default`, else null.
 
@@ -354,10 +358,21 @@ def default_tree(
     nested default is the one shape not built here — it falls through to
     null, which is what a reader that does not understand the default must
     do anyway.
+
+    `write` is the other direction, a batch being appended without the
+    field: its `write-default`, else null — and for a required field with no
+    `write-default` an error, since the spec says the writer must fail.
     """
     ref t = store.nodes[f.type]
-    if f.has_initial_default and t.kind == TK_PRIMITIVE:
-        var doc = parse_json(f.initial_default)
+    var has = f.has_write_default if write else f.has_initial_default
+    if write and f.required and not (has and t.kind == TK_PRIMITIVE):
+        raise Error(
+            "iceberg: the batch has no column for required field '"
+            + f.name
+            + "', which has no write-default"
+        )
+    if has and t.kind == TK_PRIMITIVE:
+        var doc = parse_json(f.write_default if write else f.initial_default)
         var d = datum_from_json_prim(
             t.prim, t.precision, t.scale, t.length, doc, doc.root
         )
@@ -414,7 +429,11 @@ def cast_tree(
     field_id: Int,
     nullable: Bool,
     mut dst: ArrayArena,
+    write: Bool = False,
 ) raises -> Int:
+    """The column at `node` in `src`, at the table's type `ti`, into `dst`.
+    A struct field the column lacks gets its default: the `initial-default`
+    when reading, the `write-default` when `write` (see `default_tree`)."""
     ref t = store.nodes[ti]
     ref s = src.nodes[node]
     if t.kind == TK_PRIMITIVE:
@@ -439,7 +458,7 @@ def cast_tree(
             ref f = t.fields[k]
             var at = _child_by_id(src, node, f.id)
             if at < 0:
-                kids.append(default_tree(dst, store, f, s.length))
+                kids.append(default_tree(dst, store, f, s.length, write))
             else:
                 kids.append(
                     cast_tree(
@@ -451,6 +470,7 @@ def cast_tree(
                         f.id,
                         not f.required,
                         dst,
+                        write,
                     )
                 )
         var out = ArrayData(ArrowType(AT_STRUCT), name)
@@ -478,6 +498,7 @@ def cast_tree(
             t.element_id,
             not t.element_required,
             dst,
+            write,
         )
         var out = _container_of(s, ArrowType(AT_LIST), name, field_id, nullable)
         out.children.append(kid)
@@ -501,7 +522,9 @@ def cast_tree(
         val_at = src.nodes[entries].children[1]
     var pair = List[Int]()
     pair.append(
-        cast_tree(src, key_at, store, t.key, KEY_NAME, t.key_id, False, dst)
+        cast_tree(
+            src, key_at, store, t.key, KEY_NAME, t.key_id, False, dst, write
+        )
     )
     pair.append(
         cast_tree(
@@ -513,6 +536,7 @@ def cast_tree(
             t.value_id,
             not t.value_required,
             dst,
+            write,
         )
     )
     var kv = ArrayData(ArrowType(AT_STRUCT), ENTRIES_NAME)
