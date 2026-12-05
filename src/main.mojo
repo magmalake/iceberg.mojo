@@ -13,6 +13,7 @@
                                                        [--select a,b,c]
                                                        [--rebase FROM=TO]
     iceberg-mojo inspect   <metadata.json | table-dir> <name> [--schema]
+    iceberg-mojo remove-orphan-files <table> [--older-than 3d] [--delete]
 
 `files` prints the plan-files JSON, which is the same shape iceberg-rs.mojo's
 `ib_scan_plan_files_json` emits, so the two can be diffed directly.
@@ -20,6 +21,12 @@
 `inspect` prints one of the metadata tables (`snapshots`, `history`, `refs`,
 `metadata_log_entries`, `manifests`, `files`) as JSON rows, or with
 `--schema` its column names and Arrow types. See iceberg/inspect.mojo.
+
+`remove-orphan-files` lists the files under the table's location that its
+metadata does not reference and that are older than `--older-than` (3d; a
+duration such as 36h, 4d or 90m, at least 24h without
+`--allow-short-older-than`). It deletes them only with `--delete`. See
+iceberg/orphans.mojo.
 
 `cat` reads the rows themselves — deletes applied, filter evaluated,
 projection resolved by field id — and prints them as CSV or JSON.
@@ -46,6 +53,7 @@ from iceberg.catalog.sql import SqlCatalog
 from iceberg.inspect import batch_json, batch_schema, metadata_table
 from iceberg.io import FileIO
 from iceberg.json import substr
+from iceberg.orphans import DEFAULT_ORPHAN_AGE_MS, OrphanOptions
 from iceberg.read import ScanOptions
 
 
@@ -62,6 +70,7 @@ comptime USAGE = String(
     "  iceberg-mojo inspect   <table> <name> [--schema]\n"
     "                         name: snapshots, history, refs,\n"
     "                         metadata_log_entries, manifests, files\n"
+    "  iceberg-mojo remove-orphan-files <table> [--older-than 3d] [--delete]\n"
     "\n"
     "<table> is a metadata.json, a table directory, a file:// or s3:// URI,\n"
     "or — with --rest and --table — a table in a REST catalog.\n"
@@ -90,6 +99,10 @@ comptime USAGE = String(
     "  --warehouse W     warehouse root for --sql, or to ask the REST\n"
     "                    catalog for\n"
     "  --no-vend         do not ask the catalog to vend credentials\n"
+    "  --older-than D    remove-orphan-files: only files older than D\n"
+    "                    (3d; e.g. 36h, 4d), at least 24h unless\n"
+    "                    --allow-short-older-than\n"
+    "  --delete          remove-orphan-files: delete (default: dry run)\n"
 )
 
 
@@ -106,6 +119,37 @@ def split_commas(s: String) -> List[String]:
         out.append(substr(s, start, c))
         start = c + 1
     return out^
+
+
+def parse_duration_ms(s: String) raises -> Int64:
+    """`90s`, `30m`, `36h`, `3d` or `500ms` in milliseconds."""
+    var unit = Int64(0)
+    var digits = String("")
+    if s.endswith("ms"):
+        unit = 1
+        digits = substr(s, 0, s.byte_length() - 2)
+    elif s.endswith("s"):
+        unit = 1000
+    elif s.endswith("m"):
+        unit = 60_000
+    elif s.endswith("h"):
+        unit = 3_600_000
+    elif s.endswith("d"):
+        unit = 86_400_000
+    if unit == 0:
+        raise Error(
+            "a duration needs a unit (ms, s, m, h, d), e.g. 3d: '" + s + "'"
+        )
+    if unit != 1:
+        digits = substr(s, 0, s.byte_length() - 1)
+    var n: Int
+    try:
+        n = Int(digits)
+    except:
+        raise Error("not a duration: '" + s + "'")
+    if n < 0:
+        raise Error("a duration cannot be negative: '" + s + "'")
+    return Int64(n) * unit
 
 
 def main() raises:
@@ -148,6 +192,9 @@ def main() raises:
     var warehouse = String("")
     var vend = True
     var sql_uri = String("")
+    var older_than = DEFAULT_ORPHAN_AGE_MS
+    var delete = False
+    var allow_short = False
 
     var k = first_option
     while k < len(args):
@@ -213,6 +260,15 @@ def main() raises:
                 k += 2
             case "--no-vend":
                 vend = False
+                k += 1
+            case "--older-than" if k + 1 < len(args):
+                older_than = parse_duration_ms(String(args[k + 1]))
+                k += 2
+            case "--delete":
+                delete = True
+                k += 1
+            case "--allow-short-older-than":
+                allow_short = True
                 k += 1
             case "--schema":
                 schema_only = True
@@ -333,6 +389,42 @@ def main() raises:
             print(batch_schema(batch), end="")
         else:
             print(batch_json(batch))
+    elif command == "remove-orphan-files":
+        var options = OrphanOptions(older_than, not delete)
+        options.allow_short_older_than = allow_short
+        var r = table.remove_orphan_files_with(options)
+        for j in range(len(r.orphans)):
+            print(r.orphans[j].size, r.orphans[j].location)
+        print(
+            "orphans:",
+            r.count(),
+            "files,",
+            r.orphan_bytes,
+            "bytes, older than",
+            older_than,
+            "ms; listed",
+            r.listed,
+            "files under",
+            len(r.locations),
+            "directories, kept",
+            r.kept_recent,
+            "too recent",
+        )
+        for j in range(len(r.skipped_locations)):
+            print(
+                "not listed (outside the table location):",
+                r.skipped_locations[j],
+            )
+        if r.dry_run:
+            print("dry run: nothing deleted; pass --delete to remove them")
+        else:
+            print(
+                "deleted:", len(r.deleted), "files,", r.deleted_bytes, "bytes"
+            )
+            for j in range(len(r.failed)):
+                print("failed:", r.failed[j], r.failures[j])
+            if len(r.failed) > 0:
+                raise Error(String(len(r.failed)) + " deletes failed")
     else:
         print(USAGE)
         raise Error("unknown command '" + command + "'")

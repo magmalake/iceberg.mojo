@@ -46,6 +46,7 @@ echo "== building tests"
 mojo build tests/iceberg_test.mojo $ICEBERG_INCLUDES -o build/iceberg-test || exit 1
 mojo build tests/theta_test.mojo $ICEBERG_INCLUDES -o build/theta-test || exit 1
 mojo build tests/glue_test.mojo $ICEBERG_INCLUDES -o build/glue-test || exit 1
+mojo build tests/orphan_test.mojo $ICEBERG_INCLUDES -o build/orphan-test || exit 1
 
 # ── PostgreSQL ─────────────────────────────────────────────────────────────
 # The SQL catalog's second backend. One cluster for the whole run; each test
@@ -172,4 +173,6 @@ echo "== running theta sketch and table statistics tests"
 ./build/theta-test || status=1
 echo "== running SigV4 and Glue catalog tests"
 ./build/glue-test || status=1
+echo "== running remove_orphan_files tests"
+ICEBERG_TEST_ORPHAN_ROOT="$WORK/orphans" ./build/orphan-test || status=1
 exit $status
