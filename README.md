@@ -169,6 +169,7 @@ self-checked — the expected values come from them, never from this code. See
 | **(o)** Row lineage on tables we write | **fastavro** + the v3 spec's rules | ✅ manifest-list `first_row_id`s tile `0..next-row-id` on all 5 shapes; data files inherit (null), as the spec requires. PyIceberg cannot check this — see below |
 | **(p)** PyIceberg **appends to a table we created**, and we read the result | PyIceberg | ✅ 2 tables, 18 + 6 = 24 rows, `_row_id` still intact |
 | **(q)** REST commit — requirements, 409 retry, `Idempotency-Key` replay, 5xx → `CommitStateUnknown` | the REST spec, against a mock that checks | ✅ v2 and v3 create + append; a rigged 409 retried; a rigged applied-then-500 recovered by the key, landing **one** snapshot; a server that will not deduplicate reported as unknown state |
+| **(q′)** Glue catalog — ours and PyIceberg's `GlueCatalog` on the same tables, in turn | PyIceberg 0.11.1 + boto3, against a local Glue mock that verifies every SigV4 signature and enforces `VersionId` (**not AWS**) | ✅ each reads the other's tables cell-exact; three commits by two implementations through one `VersionId` chain; 14 Glue columns identical to PyIceberg's; and, against the mock alone, a stale `VersionId` refused, a rigged conflict retried, a rigged applied-then-500 reported as `CommitStateUnknown` |
 | **(r)** `s3://` write end to end | itself, read back | ✅ create, 2 appends, 12 rows, partition pruning; MinIO verifies every signature |
 | **(s)** Tables **we delete from and overwrite** — rows, snapshots, summaries | PyIceberg **and** DuckDB | ✅ **22 / 22 tables**: merge-on-read and copy-on-write deletes across unpartitioned / identity / bucket[4] / day at v2 and v3, a second delete that merges a vector, a filtered and an unfiltered overwrite, two dynamic partition overwrites, one equality delete — cell-exact both ways |
 | **(s′)** Tables whose **partition spec we changed** between appends — specs, rows, filtered rows, planned files, partition tuples | PyIceberg **and** DuckDB | ✅ **8 / 8 tables** (three specs at v2 and v3; merge-on-read and copy-on-write deletes, a filtered overwrite and an expiry across two specs): specs equal to what PyIceberg's `update_spec` commits, rows and 3 filters each read alike both ways, the files we plan the files PyIceberg plans, and every file's partition tuple PyIceberg's transforms of its rows |
@@ -761,6 +762,67 @@ per-prefix STS credential is used for exactly the objects it was issued for.
 `tests/rest_server.py` is a mock catalog the test runner starts; it demands
 `Authorization: Bearer` and echoes the delegation header back, so the client's
 headers are proved rather than assumed.
+
+**SigV4.** With PyIceberg's properties — `rest.sigv4-enabled`,
+`rest.signing-name` (default `execute-api`), `rest.signing-region` and the
+`client.*` credentials — every request is signed with AWS SigV4 instead of
+carrying a bearer token. That is all Glue's Iceberg REST endpoint needs:
+
+```mojo
+var config = RestCatalogConfig("https://glue.eu-west-1.amazonaws.com/iceberg")
+config.apply_properties({
+    "rest.sigv4-enabled": "true", "rest.signing-name": "glue",
+    "rest.signing-region": "eu-west-1", "warehouse": "123456789012",
+})                                       # credentials: client.* or AWS_*
+var catalog = RestCatalog(config^, FileIO.local())
+catalog.connect()                        # the prefix comes back as catalogs/<id>
+```
+
+The REST mock accepts a SigV4 signature in place of the token and checks it
+the way AWS does (`tests/sigv4_verify.py`, which botocore's signatures from
+PyIceberg's own SigV4 REST client also pass). Glue itself has not been called.
+
+### Glue catalog
+
+`GlueCatalog` speaks the AWS Glue Data Catalog's own API — JSON 1.1 over
+HTTPS, SigV4 for service `glue` — with the surface of the other catalogs:
+namespaces (Glue databases, one level deep) with properties, list, load,
+create, drop, rename, and the same commit operations (`append`,
+`delete_where`, `overwrite`, `dynamic_partition_overwrite`, `update_schema`, `update_spec`).
+
+```mojo
+from iceberg.catalog.glue import GlueCatalog
+
+var catalog = GlueCatalog.from_properties("glue", {
+    "glue.region": "eu-west-1", "warehouse": "s3://bucket/warehouse",
+})
+catalog.create_namespace("db")
+var t = catalog.create_table("db", "orders", schema)
+_ = catalog.append("db", "orders", [batch])
+```
+
+The mapping is PyIceberg's and Java's, so each reads what the other writes:
+a table is a Glue table with `table_type = ICEBERG` (any case) and
+`metadata_location` in its parameters, `previous_metadata_location` naming the
+version before, the table properties copied in, and a `StorageDescriptor` with
+the location and the columns (`iceberg.field.id`, `iceberg.field.optional`,
+`iceberg.field.current`). A Glue table that is not Iceberg is refused on load
+and left out of `list_tables`. A commit writes the new metadata file, then
+`UpdateTable` with the `VersionId` it was planned against (and `SkipArchive`,
+`glue.skip-archive`, default true); a `ConcurrentModificationException` deletes
+that file, reloads and retries, and a 5xx or transport failure after sending
+is reported as `CommitStateUnknown` with the file kept. Glue has no rename, so
+`rename_table` creates the new table pointing at the same metadata and deletes
+the old one. Properties: `glue.region`, `glue.endpoint`, `glue.id` (sent as
+`CatalogId`), `warehouse`, and credentials from `glue.*`, `client.*`, `s3.*`,
+then `AWS_*`.
+
+**Not verified against AWS.** `tests/glue_server.py` is the Glue the tests
+use: it verifies each request's SigV4 signature, enforces `VersionId`, pages
+two results at a time and has rigged conflict and applied-then-500 tables.
+`pixi run verify-glue-catalog` (gate (q′), in CI) points PyIceberg's own
+`GlueCatalog` — boto3 with `glue.endpoint` — at the same mock and has both
+implementations read and commit to the same tables in turn.
 
 ### SQL catalog
 
