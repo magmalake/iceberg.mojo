@@ -1,0 +1,159 @@
+{
+ "table": "nested_evo_v2",
+ "name": "files",
+ "columns": [
+  {
+   "name": "content",
+   "type": "int8",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "file_path",
+   "type": "string",
+   "nullable": false,
+   "cells": [
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/nested_evo_v2/data/00000-0-aeb89c39-0133-4378-aa57-3e8dfdb139c9.parquet\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/nested_evo_v2/data/00000-0-9c4a384f-144d-49e1-920e-b270fe92bc91.parquet\""
+   ]
+  },
+  {
+   "name": "file_format",
+   "type": "dictionary<values=string, indices=int32, ordered=0>",
+   "nullable": false,
+   "cells": [
+    "\"PARQUET\"",
+    "\"PARQUET\""
+   ]
+  },
+  {
+   "name": "spec_id",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "partition",
+   "type": "struct<>",
+   "nullable": false,
+   "cells": [
+    "{}",
+    "{}"
+   ]
+  },
+  {
+   "name": "record_count",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "4",
+    "4"
+   ]
+  },
+  {
+   "name": "file_size_in_bytes",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "2333",
+    "1964"
+   ]
+  },
+  {
+   "name": "column_sizes",
+   "type": "map<int32, int64>",
+   "nullable": true,
+   "cells": [
+    "[[1,120],[4,89],[5,125],[7,85],[6,87]]",
+    "[[1,120],[4,85],[5,102],[6,93]]"
+   ]
+  },
+  {
+   "name": "value_counts",
+   "type": "map<int32, int64>",
+   "nullable": true,
+   "cells": [
+    "[[1,4],[4,4],[5,4],[7,4],[6,4]]",
+    "[[1,4],[4,4],[5,4],[6,5]]"
+   ]
+  },
+  {
+   "name": "null_value_counts",
+   "type": "map<int32, int64>",
+   "nullable": true,
+   "cells": [
+    "[[1,0],[4,2],[5,1],[7,2],[6,2]]",
+    "[[1,0],[4,2],[5,1],[6,2]]"
+   ]
+  },
+  {
+   "name": "nan_value_counts",
+   "type": "map<int32, int64>",
+   "nullable": true,
+   "cells": [
+    "[]",
+    "[]"
+   ]
+  },
+  {
+   "name": "lower_bounds",
+   "type": "map<int32, binary>",
+   "nullable": true,
+   "cells": [
+    "[[1,\"0500000000000000\"]]",
+    "[[1,\"0100000000000000\"]]"
+   ]
+  },
+  {
+   "name": "upper_bounds",
+   "type": "map<int32, binary>",
+   "nullable": true,
+   "cells": [
+    "[[1,\"0800000000000000\"]]",
+    "[[1,\"0400000000000000\"]]"
+   ]
+  },
+  {
+   "name": "key_metadata",
+   "type": "binary",
+   "nullable": true,
+   "cells": [
+    "null",
+    "null"
+   ]
+  },
+  {
+   "name": "split_offsets",
+   "type": "list<item: int64>",
+   "nullable": true,
+   "cells": [
+    "[4]",
+    "[4]"
+   ]
+  },
+  {
+   "name": "equality_ids",
+   "type": "list<item: int32>",
+   "nullable": true,
+   "cells": [
+    "null",
+    "null"
+   ]
+  },
+  {
+   "name": "sort_order_id",
+   "type": "int32",
+   "nullable": true,
+   "cells": [
+    "null",
+    "null"
+   ]
+  }
+ ]
+}

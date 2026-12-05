@@ -1,0 +1,46 @@
+{
+ "table": "deletes_v2",
+ "name": "history",
+ "columns": [
+  {
+   "name": "made_current_at",
+   "type": "timestamp[ms]",
+   "nullable": false,
+   "cells": [
+    "1788037867412",
+    "1788037867416",
+    "1788037867421"
+   ]
+  },
+  {
+   "name": "snapshot_id",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "5037515083353772003",
+    "5888045886729983414",
+    "1857656291423077900"
+   ]
+  },
+  {
+   "name": "parent_id",
+   "type": "int64",
+   "nullable": true,
+   "cells": [
+    "null",
+    "5037515083353772003",
+    "5888045886729983414"
+   ]
+  },
+  {
+   "name": "is_current_ancestor",
+   "type": "bool",
+   "nullable": false,
+   "cells": [
+    "true",
+    "true",
+    "true"
+   ]
+  }
+ ]
+}

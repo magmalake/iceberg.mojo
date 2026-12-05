@@ -1,0 +1,46 @@
+{
+ "table": "ident_part",
+ "name": "history",
+ "columns": [
+  {
+   "name": "made_current_at",
+   "type": "timestamp[ms]",
+   "nullable": false,
+   "cells": [
+    "1788037648981",
+    "1788037649003",
+    "1788037649026"
+   ]
+  },
+  {
+   "name": "snapshot_id",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "7103810423227856906",
+    "6754778418258695618",
+    "7164457342194366606"
+   ]
+  },
+  {
+   "name": "parent_id",
+   "type": "int64",
+   "nullable": true,
+   "cells": [
+    "null",
+    "7103810423227856906",
+    "6754778418258695618"
+   ]
+  },
+  {
+   "name": "is_current_ancestor",
+   "type": "bool",
+   "nullable": false,
+   "cells": [
+    "true",
+    "true",
+    "true"
+   ]
+  }
+ ]
+}

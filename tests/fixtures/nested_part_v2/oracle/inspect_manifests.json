@@ -1,0 +1,114 @@
+{
+ "table": "nested_part_v2",
+ "name": "manifests",
+ "columns": [
+  {
+   "name": "content",
+   "type": "int8",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "path",
+   "type": "string",
+   "nullable": false,
+   "cells": [
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/nested_part_v2/metadata/0678753a-1107-424e-895b-b89d8ba72ef4-m0.avro\"",
+    "\"file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db/nested_part_v2/metadata/2f1e9dca-9435-48e4-b3f0-e9a8ad952acc-m0.avro\""
+   ]
+  },
+  {
+   "name": "length",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "5485",
+    "5234"
+   ]
+  },
+  {
+   "name": "partition_spec_id",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "1",
+    "1"
+   ]
+  },
+  {
+   "name": "added_snapshot_id",
+   "type": "int64",
+   "nullable": false,
+   "cells": [
+    "342378342637413613",
+    "1049716157472046928"
+   ]
+  },
+  {
+   "name": "added_data_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "4",
+    "3"
+   ]
+  },
+  {
+   "name": "existing_data_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "deleted_data_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "added_delete_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "existing_delete_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "deleted_delete_files_count",
+   "type": "int32",
+   "nullable": false,
+   "cells": [
+    "0",
+    "0"
+   ]
+  },
+  {
+   "name": "partition_summaries",
+   "type": "list<item: struct<contains_null: bool not null, contains_nan: bool, lower_bound: string, upper_bound: string>>",
+   "nullable": false,
+   "cells": [
+    "[{\"contains_null\":true,\"contains_nan\":false,\"lower_bound\":\"apac\",\"upper_bound\":\"us\"}]",
+    "[{\"contains_null\":true,\"contains_nan\":false,\"lower_bound\":\"eu\",\"upper_bound\":\"us\"}]"
+   ]
+  }
+ ]
+}

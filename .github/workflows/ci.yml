@@ -184,6 +184,8 @@ jobs:
           pixi run ./build/iceberg-mojo schema tests/fixtures/evolved
           pixi run ./build/iceberg-mojo snapshots tests/fixtures/unpartitioned
           REBASE='file:///Users/mseritan/dev/magmalake/iceberg.mojo/build/warehouse-root/warehouse/db=tests/fixtures'
+          pixi run ./build/iceberg-mojo inspect tests/fixtures/day_part files \
+            --rebase "$REBASE"
           pixi run ./build/iceberg-mojo files tests/fixtures/ident_part \
             --filter '["=","region","eu"]' --rebase "$REBASE"
           pixi run ./build/iceberg-mojo cat tests/fixtures/dv_v3 \
