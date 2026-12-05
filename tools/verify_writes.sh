@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 #
-# Write forty-nine tables with this library — ten appended to, twenty-two
+# Write fifty-one tables with this library — ten appended to, twenty-two
 # deleted from or overwritten, four with structs, lists and maps in them,
 # five whose snapshots it expired (and whose old metadata files it deleted),
-# and eight whose partition spec it changed between appends —
+# eight whose partition spec it changed between appends, and two with
+# branches and tags it made, wrote to and expired —
 # then read every one of them with PyIceberg 0.11.1 and DuckDB 1.5.5 and check
 # they agree, cell for cell. Then import a nested *scan* into pyarrow over the
 # Arrow C Data Interface. Finally let PyIceberg *append* to four of them, two
-# of which this library has deleted from, and read the results back here.
+# of which this library has deleted from, and read the results back here; and
+# let PyIceberg make a tag and branches on a refs table, which the CLI built
+# here must list and read as PyIceberg does.
 #
 # The venv is the same one `pixi run bench` builds; `uv` creates it if it is
 # not there. Nothing is checked in: the tables live under build/.
@@ -36,11 +39,13 @@ rm -rf "$WAREHOUSE"
 echo "== writing tables into $WAREHOUSE"
 ./build/write-tables "$WAREHOUSE"
 
+mojo build src/main.mojo $ICEBERG_INCLUDES -o build/iceberg-mojo
+
 echo "== verifying with PyIceberg and DuckDB"
-"$VENV/bin/python" tools/verify_written.py "$WAREHOUSE" --append-with-pyiceberg
+"$VENV/bin/python" tools/verify_written.py "$WAREHOUSE" --append-with-pyiceberg \
+    --mojo-cli build/iceberg-mojo
 
 echo "== reading the PyIceberg-appended tables back with iceberg-mojo"
-mojo build src/main.mojo $ICEBERG_INCLUDES -o build/iceberg-mojo
 count_rows() {
     ./build/iceberg-mojo cat "$1" --select id --format csv \
         | tail -n +2 | wc -l | tr -d ' '

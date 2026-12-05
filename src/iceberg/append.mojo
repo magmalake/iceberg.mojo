@@ -72,6 +72,9 @@ struct AppendResult(Copyable, Movable):
     var manifest_list: String
     var manifest_paths: List[String]
     var data_files: List[DataFile]
+    var branch: String
+    """The branch the new snapshot goes on: `main` unless the commit was
+    moved onto another one (`manage_snapshots.onto_branch`)."""
 
     def __init__(
         out self,
@@ -80,12 +83,14 @@ struct AppendResult(Copyable, Movable):
         var manifest_list: String,
         var manifest_paths: List[String],
         var data_files: List[DataFile],
+        var branch: String = MAIN_BRANCH,
     ):
         self.metadata = metadata^
         self.snapshot_id = snapshot_id
         self.manifest_list = manifest_list^
         self.manifest_paths = manifest_paths^
         self.data_files = data_files^
+        self.branch = branch^
 
     def __init__(out self, *, copy: Self):
         self.metadata = copy.metadata.copy()
@@ -93,6 +98,7 @@ struct AppendResult(Copyable, Movable):
         self.manifest_list = copy.manifest_list.copy()
         self.manifest_paths = copy.manifest_paths.copy()
         self.data_files = copy.data_files.copy()
+        self.branch = copy.branch.copy()
 
     def __init__(out self, *, deinit move: Self):
         self.metadata = move.metadata^
@@ -100,6 +106,7 @@ struct AppendResult(Copyable, Movable):
         self.manifest_list = move.manifest_list^
         self.manifest_paths = move.manifest_paths^
         self.data_files = move.data_files^
+        self.branch = move.branch^
 
     def added_records(self) -> Int64:
         var n: Int64 = 0

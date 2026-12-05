@@ -73,7 +73,14 @@ from ..delete import (
     prepare_overwrite,
 )
 from ..io import FileIO, dirname, join_path
+from ..manage_snapshots import (
+    ManageSnapshots,
+    branch_state,
+    onto_branch,
+    prepare_ref_update,
+)
 from ..manifest import DataFile
+from ..metadata import MAIN_BRANCH
 from ..schema import Schema
 from ..transforms import PartitionSpec
 from ..update_schema import UpdateSchema, prepare_schema_update
@@ -683,8 +690,10 @@ struct SqlCatalog(Movable):
         data_files: List[DataFile],
         retries: Int = 4,
         spec_id: Int = -1,
+        branch: String = MAIN_BRANCH,
     ) raises -> Table:
-        """Commit already-written data files as one append snapshot.
+        """Commit already-written data files as one append snapshot (to
+        `branch`, whose head is then the parent, when it is not `main`).
 
         Each attempt writes a fresh metadata JSON file (and, inside
         `prepare_append`, a fresh manifest and manifest list); a refused
@@ -700,12 +709,16 @@ struct SqlCatalog(Movable):
         )
         var attempt = 0
         while True:
-            var result = prepare_append(
-                loaded.io,
+            var result = onto_branch(
+                prepare_append(
+                    loaded.io,
+                    branch_state(loaded.metadata, branch),
+                    data_files.copy(),
+                    Dict[String, String](),
+                    written_spec,
+                ),
                 loaded.metadata,
-                data_files.copy(),
-                Dict[String, String](),
-                written_spec,
+                branch,
             )
             var version = next_metadata_version(result.metadata)
             var new_path = join_path(
@@ -744,9 +757,13 @@ struct SqlCatalog(Movable):
         name: String,
         batches: List[RecordBatch],
         retries: Int = 4,
+        branch: String = MAIN_BRANCH,
     ) raises -> Table:
-        """Write `batches` into the table's location, then commit them."""
+        """Write `batches` into the table's location, then commit them (to
+        `branch` when it is not `main`)."""
         var loaded = self.load_table(namespace, name)
+        # A tag is refused before anything is written.
+        _ = branch_state(loaded.metadata, branch)
         var options = WriteOptions.from_properties(loaded.metadata.properties)
         var files = write_data_files(
             loaded.io,
@@ -758,7 +775,12 @@ struct SqlCatalog(Movable):
             options,
         )
         return self.commit_append(
-            namespace, name, files, retries, loaded.metadata.default_spec_id
+            namespace,
+            name,
+            files,
+            retries,
+            loaded.metadata.default_spec_id,
+            branch,
         )
 
     def commit_change(
@@ -770,26 +792,28 @@ struct SqlCatalog(Movable):
         batches: List[RecordBatch],
         mode: String,
         retries: Int = 4,
+        branch: String = MAIN_BRANCH,
     ) raises -> Table:
         """A delete or an overwrite, committed through the same guarded swap
         an append uses — the plan is entirely in the manifest list, so there
-        is no per-operation update to the catalog row."""
+        is no per-operation update to the catalog row. To `branch`, planned
+        against its head, when it is not `main`."""
         var loaded = self.load_table(namespace, name)
         var attempt = 0
         while True:
             var result: AppendResult
+            var state = branch_state(loaded.metadata, branch)
             if kind == COMMIT_DELETE:
-                result = prepare_delete(
-                    loaded.io, loaded.metadata, filter_dsl, mode
-                )
+                result = prepare_delete(loaded.io, state, filter_dsl, mode)
             elif kind == COMMIT_OVERWRITE:
                 result = prepare_overwrite(
-                    loaded.io, loaded.metadata, batches, filter_dsl
+                    loaded.io, state, batches, filter_dsl
                 )
             else:
                 result = prepare_dynamic_partition_overwrite(
-                    loaded.io, loaded.metadata, batches
+                    loaded.io, state, batches
                 )
+            result = onto_branch(result^, loaded.metadata, branch)
             var version = next_metadata_version(result.metadata)
             var new_path = join_path(
                 dirname(loaded.metadata_location), metadata_file_name(version)
@@ -922,6 +946,58 @@ struct SqlCatalog(Movable):
                 )
             loaded = self.load_table(namespace, name)
 
+    def manage_snapshots(
+        mut self,
+        namespace: String,
+        name: String,
+        update: ManageSnapshots,
+        retries: Int = 4,
+    ) raises -> Table:
+        """Commit branch and tag changes: a new metadata file and the
+        guarded swap.
+
+        A swap that finds the pointer moved reloads and applies the same
+        changes to the refs that are there then, refusing them if they no
+        longer make sense. Changes that leave the refs as they are commit
+        nothing.
+        """
+        var loaded = self.load_table(namespace, name)
+        var attempt = 0
+        while True:
+            var c = prepare_ref_update(loaded.metadata, update)
+            if not c.changed():
+                return loaded^
+            var version = next_metadata_version(c.metadata)
+            var new_path = join_path(
+                dirname(loaded.metadata_location), metadata_file_name(version)
+            )
+            var forgotten = trim_metadata_log(c.metadata)
+            self.io.write_new(new_path, c.metadata.to_json().as_bytes())
+            if self._guarded_swap(
+                namespace, name, loaded.metadata_location, new_path
+            ):
+                if len(forgotten) > 0 and delete_after_commit(c.metadata):
+                    _ = delete_metadata_files(self.io, forgotten)
+                var out = loaded.copy()
+                out.metadata = c.metadata.copy()
+                out.metadata.metadata_file_location = new_path
+                out.metadata_location = new_path
+                return out^
+            try:
+                self.io.delete(new_path)
+            except:
+                pass
+            attempt += 1
+            if attempt > retries:
+                raise Error(
+                    "iceberg: commit failed — table has been updated by"
+                    " another process: "
+                    + namespace
+                    + "."
+                    + name
+                )
+            loaded = self.load_table(namespace, name)
+
     def delete_where(
         mut self,
         namespace: String,
@@ -929,6 +1005,7 @@ struct SqlCatalog(Movable):
         filter_dsl: String,
         mode: String = String(""),
         retries: Int = 4,
+        branch: String = MAIN_BRANCH,
     ) raises -> Table:
         """`DELETE FROM t WHERE <filter>`, committed through the catalog."""
         return self.commit_change(
@@ -939,6 +1016,7 @@ struct SqlCatalog(Movable):
             List[RecordBatch](),
             mode,
             retries,
+            branch,
         )
 
     def overwrite(
@@ -948,6 +1026,7 @@ struct SqlCatalog(Movable):
         batches: List[RecordBatch],
         filter_dsl: String = String('["true"]'),
         retries: Int = 4,
+        branch: String = MAIN_BRANCH,
     ) raises -> Table:
         """Delete what the filter matches and add `batches`, in one snapshot."""
         return self.commit_change(
@@ -958,6 +1037,7 @@ struct SqlCatalog(Movable):
             batches,
             String(""),
             retries,
+            branch,
         )
 
     def dynamic_partition_overwrite(
@@ -966,6 +1046,7 @@ struct SqlCatalog(Movable):
         name: String,
         batches: List[RecordBatch],
         retries: Int = 4,
+        branch: String = MAIN_BRANCH,
     ) raises -> Table:
         """Replace exactly the partitions the new rows land in."""
         return self.commit_change(
@@ -976,4 +1057,5 @@ struct SqlCatalog(Movable):
             batches,
             String(""),
             retries,
+            branch,
         )

@@ -182,6 +182,7 @@ self-checked — the expected values come from them, never from this code. See
 | **(x″)** Delete and overwrite on a nested table | itself, cell by cell, before and after | ✅ a v3 **deletion vector** and a **copy-on-write rewrite** over struct + list + map columns leave every surviving row byte-identical; `overwrite`, `identity(addr.city)` and `bucket[4](addr.zip)` all round-trip |
 | **(y)** A nested scan over the **Arrow C Data Interface** | `pyarrow.Array._import_from_c` | ✅ **20 columns** across 4 tables imported into pyarrow and equal to PyIceberg's own read — structs, lists and maps with their children |
 | **(z)** Metadata tables — `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests`, `files` | PyIceberg `table.inspect` | ✅ **72 / 72** (12 tables × 6), column by column: name, Arrow type, nullability and every cell |
+| **(z′)** Branches and tags **we make and write to** — ref types, snapshots, retention, each ref's rows; and refs **PyIceberg** made, read by us | PyIceberg **and** DuckDB | ✅ **2 / 2 tables** (v2, v3) with 6 refs each after an expiry; 3 PyIceberg refs over the filesystem and 3 over the SQL catalog read back alike |
 | **(x)** `expire_snapshots` | itself, file by file | ✅ a dry run that touches nothing and never names a live file; an expiry that removes exactly what a copy-on-write delete orphaned; `keep_last` and an age cut; a superseded Puffin file removed while the live one stays |
 | Tests | | **248 passing**, 0 skipped, on the pinned Mojo nightly (1.3.0.dev2026120205); the SQL-catalog tests run twice, on sqlite and on PostgreSQL |
 | CI | | 3 jobs: tests × {ubuntu, macOS}, each running the REST mock and MinIO, plus a write-interop job running PyIceberg and DuckDB against **36 tables** we wrote and importing a nested scan into pyarrow |
@@ -449,7 +450,8 @@ their age (`retain`), which is how a scheduler keeps what a live job reads.
 Retention follows the spec: every branch keeps its head, its last
 `min-snapshots-to-keep` ancestors and the ancestors younger than the age cut
 (a ref's own settings first); a tag keeps its snapshot; a branch or tag older
-than `max-ref-age-ms` goes (never `main`).
+than `max-ref-age-ms` goes (never `main`), and so does one whose snapshot is
+gone, as Java's `RemoveSnapshots` drops it. Nothing a ref reaches is removed.
 
 The files are found with set arithmetic on manifest *paths*, so the cost is
 linear in the history, not quadratic: every manifest list is read once
@@ -470,6 +472,65 @@ that fell off it once the new metadata is in place. A filesystem commit no
 longer lists the metadata directory: it looks for the one version it is about
 to write (a prefix listing) and reads `version-hint.text`, so its cost stays
 flat however many versions the table has.
+
+### Branches and tags
+
+`ManageSnapshots` records ref changes and commits them as one update —
+`table.manage_snapshots(m)` on a filesystem table, `manage_snapshots(ns,
+name, m)` on `RestCatalog` and `SqlCatalog`:
+
+```mojo
+from iceberg.manage_snapshots import ManageSnapshots
+
+var m = ManageSnapshots()
+m.create_branch("audit")                      # at the current snapshot
+m.create_tag("v1", snapshot_id)
+m.set_max_ref_age_ms("v1", 30 * 86_400_000)
+m.set_min_snapshots_to_keep("audit", 2)
+m.set_max_snapshot_age_ms("audit", 86_400_000)
+m.replace_branch("old", "main")               # or replace_branch(name, id)
+m.fast_forward("main", "audit")
+m.rename_branch("audit", "audited")
+m.drop_tag("t_tmp")
+_ = table.manage_snapshots(m)
+```
+
+The semantics are Java's `ManageSnapshots` (`UpdateSnapshotReferencesOperation`
+and `SetSnapshotOperation`): the changes are applied when the commit is
+prepared, so a commit that loses a race re-applies them to the refs that won.
+Refused, as Java refuses them: creating a name that exists, a missing ref, a
+tag where a branch is needed and the reverse, an unknown snapshot id,
+dropping or renaming `main`, branch-only retention on a tag, and a
+fast-forward whose target does not descend from the branch's head. Moving
+`main` moves the current snapshot and logs it. Through a REST catalog the
+request sends `remove-snapshot-ref` and `set-snapshot-ref`, with
+`assert-ref-snapshot-id` for every ref it touches (`null` for one that must
+not exist yet).
+
+`append`, `delete_where` (both modes), `overwrite` and
+`dynamic_partition_overwrite` take an optional `branch`. The new snapshot's
+parent is that branch's head, only that ref moves, and validation and the
+manifests carried forward come from the branch's state; a branch that does
+not exist yet is created from the table's current state, as Java's
+`SnapshotProducer` does. Writing to a tag is refused. The default is `main`,
+which behaves exactly as before. A scan reads a ref with `use_ref`.
+
+Where PyIceberg 0.11.1 differs, this follows Java: PyIceberg's
+`create_branch` and `create_tag` overwrite an existing ref, and its
+`remove_branch` and `remove_tag` do not check the ref's type and will remove
+`main`; it has no replace, rename, fast-forward or retention setters, and its
+branch append drops the branch's retention, which Java and this code keep.
+One deliberate difference from Java: `create_branch` on a table with no
+snapshot is refused, where Java commits an empty snapshot — append to the
+branch instead, which creates it.
+
+`pixi run verify-writes` has PyIceberg and DuckDB read a table with tags,
+branches written to (append, both deletes, overwrite, dynamic overwrite),
+renamed, fast-forwarded and expired: every ref's type, snapshot and retention
+equal to what PyIceberg's own `manage_snapshots()` commits, every ref's rows,
+and no file a ref reaches removed. PyIceberg then adds its own tag and
+branches and appends to them, and we must list and read them as it does.
+`pixi run verify-sql-catalog` does both directions through the SQL catalog.
 
 ### Schema evolution
 
@@ -1357,6 +1418,7 @@ pixi run verify-pg-catalog  # the same, over PostgreSQL
 | `iceberg.delete` | `prepare_delete`, `prepare_overwrite`, `write_deletion_vectors`, `write_position_deletes`, `write_equality_deletes` |
 | `iceberg.update_schema` | `UpdateSchema` (`add_column`, `add_nested_column`, `rename_column`, `make_column_optional`, `update_column_type`, `delete_column`, `move_first`, `move_before`, `move_after`, `union_by_name`), `prepare_schema_update`, `schema_update_body` |
 | `iceberg.update_spec` | `UpdateSpec` (`add_field`, `remove_field`, `rename_field`), `prepare_spec_update`, `spec_update_body` |
+| `iceberg.manage_snapshots` | `ManageSnapshots` (`create_branch`, `create_tag`, `replace_branch`, `replace_tag`, `fast_forward`, `rename_branch`, `drop_branch`, `drop_tag`, retention setters), `prepare_ref_update`, `ref_update_body`, `branch_state`, `onto_branch` |
 | `iceberg.maintain` | `expire_snapshots`, `expire_with_policy`, `ExpirePolicy`, `plan_expiry`, `delete_expired_files`, `ExpireResult` |
 | `iceberg.metadata_log` | `trim_metadata_log`, `write.metadata.previous-versions-max`, `write.metadata.delete-after-commit.enabled` |
 | `iceberg.scan` | `TableScan`, `FileScanTask`, `BatchReader` — `plan_files`, `plan_files_with`, `to_table`, `to_batches`, `to_batch_reader`, `count` |
