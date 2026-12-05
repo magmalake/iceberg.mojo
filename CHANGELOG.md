@@ -12,12 +12,14 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ### Added
 
+- Branches and tags: `ManageSnapshots` creates, replaces, renames, fast-forwards and drops refs with retention, and appends, deletes and overwrites can target a branch, through all three catalogs (#118).
 - Metadata tables `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests` and `files` as Arrow batches (`iceberg.inspect`), and `iceberg-mojo inspect <table> <name>` (#121).
 - `UpdateSchema.delete_column`, `move_first`, `move_before` and `move_after`, at any depth, with Java's refusals (#117).
 - Theta sketches: `compute_table_stats` writes and commits NDV statistics, `column_ndv` reads them, and `apache-datasketches-theta-v1` blobs are decoded (#120).
 - Column defaults (v3): `add_column(..., default=)` sets `initial-default` and `write-default` and allows a required column, `set_column_default` changes `write-default`, and an append fills a missing column with its `write-default` (#124).
 - Partition spec evolution: `UpdateSpec` adds, removes and renames partition fields, committed through the filesystem, REST and SQL catalogs (#116).
 - `GlueCatalog` for the AWS Glue Data Catalog, and SigV4 signing for `RestCatalog` (`rest.sigv4-enabled`), tested against local mocks, not AWS (#122).
+- `list<primitive>` columns through `ColumnBuilder` and `batch_of` (`add_strings`, `add_ints`, `add_floats`, `add_bools`, `add_datums`), the readers `list_at`, `strings_at`, `ints_at`, `floats_at`, `bools_at` (#84).
 
 ## [0.13.3] - 2026-12-02
 

@@ -203,21 +203,38 @@ def _apply_updates(doc, updates):
                 doc.get("last-sequence-number", 0), s.get("sequence-number", 0))
             doc["last-updated-ms"] = s.get(
                 "timestamp-ms", int(time.time() * 1000))
-            doc["snapshot-log"] = doc.get("snapshot-log", []) + [
-                {"timestamp-ms": s["timestamp-ms"],
-                 "snapshot-id": s["snapshot-id"]}]
             # v3 row lineage: the server derives `next-row-id`; there is no
             # TableUpdate that sets it.
             if doc.get("format-version", 2) >= 3 and "first-row-id" in s:
                 doc["next-row-id"] = s["first-row-id"] + s.get("added-rows", 0)
         elif action == "set-snapshot-ref":
+            # Java's metadata builder: the snapshot must exist, the ref keeps
+            # the retention settings the update carries, and only `main`
+            # moves the current snapshot and the snapshot log.
+            sid = u["snapshot-id"]
+            snaps = {s["snapshot-id"]: s for s in doc.get("snapshots", [])}
+            if sid not in snaps:
+                return "set-snapshot-ref %s: unknown snapshot %r" % (
+                    u["ref-name"], sid)
+            entry = {"snapshot-id": sid, "type": u.get("type", "branch")}
+            for k in ("min-snapshots-to-keep", "max-snapshot-age-ms",
+                      "max-ref-age-ms"):
+                if u.get(k) is not None:
+                    entry[k] = u[k]
             refs = doc.setdefault("refs", {})
-            refs[u["ref-name"]] = {
-                "snapshot-id": u["snapshot-id"],
-                "type": u.get("type", "branch"),
-            }
-            if u["ref-name"] == "main":
-                doc["current-snapshot-id"] = u["snapshot-id"]
+            refs[u["ref-name"]] = entry
+            if u["ref-name"] == "main" and doc.get("current-snapshot-id") != sid:
+                doc["current-snapshot-id"] = sid
+                doc["snapshot-log"] = doc.get("snapshot-log", []) + [
+                    {"timestamp-ms": snaps[sid]["timestamp-ms"],
+                     "snapshot-id": sid}]
+        elif action == "remove-snapshot-ref":
+            name = u["ref-name"]
+            if name not in (doc.get("refs") or {}):
+                return "remove-snapshot-ref: no ref %r" % name
+            del doc["refs"][name]
+            if name == "main":
+                doc["current-snapshot-id"] = -1
         elif action == "add-schema":
             doc["schemas"] = doc.get("schemas", []) + [u["schema"]]
             # `last-column-id` is optional (deprecated); without it the
