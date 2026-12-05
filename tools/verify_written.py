@@ -1048,7 +1048,7 @@ def _metrics_by_name(table):
     return totals, bounds
 
 
-def verify_nested_table(name, table_dir, con, want, reference):
+def verify_nested_table(name, table_dir, con, want, reference, ns="nest"):
     """A table with structs, lists and maps in it, read by somebody else.
 
     The expectation is `nest/rows.json` — the literal JSON the writer was fed
@@ -1059,20 +1059,20 @@ def verify_nested_table(name, table_dir, con, want, reference):
 
     meta = latest_metadata(table_dir)
     t = StaticTable.from_metadata("file://" + meta)
-    facts = {"name": "nest." + name, "format-version": t.metadata.format_version}
+    facts = {"name": ns + "." + name, "format-version": t.metadata.format_version}
 
     got = _nested_rows(t.schema(), t.scan().to_arrow().to_pylist())
     check(
         set(got) == set(want),
-        "nest.%s: ids %s, expected %s" % (name, sorted(got), sorted(want)),
+        "%s.%s: ids %s, expected %s" % (ns, name, sorted(got), sorted(want)),
     )
     types = {f.name: f.field_type for f in t.schema().fields}
     for i in sorted(want):
         bad = _row_diff(got[i], want[i], types, relax=True)
         check(
             not bad,
-            "nest.%s row %d, column %s:\n     got %s\n    want %s"
-            % (name, i, bad, json.dumps(got[i], sort_keys=True),
+            "%s.%s row %d, column %s:\n     got %s\n    want %s"
+            % (ns, name, i, bad, json.dumps(got[i], sort_keys=True),
                json.dumps(want[i], sort_keys=True)),
         )
     facts["pyiceberg_rows"] = len(want)
@@ -1085,15 +1085,15 @@ def verify_nested_table(name, table_dir, con, want, reference):
             duck = _nested_rows(t.schema(), records)
             check(
                 set(duck) == set(want),
-                "nest.%s/duckdb: ids %s" % (name, sorted(duck)),
+                "%s.%s/duckdb: ids %s" % (ns, name, sorted(duck)),
             )
             for i in sorted(want):
                 bad = _row_diff(duck[i], want[i], types, relax=False)
                 check(
                     not bad,
-                    "nest.%s/duckdb row %d, column %s:\n     got %s\n"
+                    "%s.%s/duckdb row %d, column %s:\n     got %s\n"
                     "    want %s"
-                    % (name, i, bad, json.dumps(duck[i], sort_keys=True),
+                    % (ns, name, i, bad, json.dumps(duck[i], sort_keys=True),
                        json.dumps(want[i], sort_keys=True)),
                 )
             facts["duckdb_rows"] = len(want)
@@ -1113,8 +1113,8 @@ def verify_nested_table(name, table_dir, con, want, reference):
     for key in ("value_counts", "null_value_counts"):
         check(
             mine[key] == truth[key],
-            "nest.%s %s differ from the rows written:\n     ours %s\n    "
-            "truth %s" % (name, key, json.dumps(mine[key], sort_keys=True),
+            "%s.%s %s differ from the rows written:\n     ours %s\n    "
+            "truth %s" % (ns, name, key, json.dumps(mine[key], sort_keys=True),
                           json.dumps(truth[key], sort_keys=True)),
         )
     disagree = sorted(
@@ -1127,8 +1127,8 @@ def verify_nested_table(name, table_dir, con, want, reference):
                 continue
             check(
                 mine[key][n] == theirs[key].get(n),
-                "nest.%s %s[%s] = %r, PyIceberg says %r"
-                % (name, key, n, mine[key][n], theirs[key].get(n)),
+                "%s.%s %s[%s] = %r, PyIceberg says %r"
+                % (ns, name, key, n, mine[key][n], theirs[key].get(n)),
             )
     facts["metrics_leaves"] = len(mine["value_counts"])
     if disagree:
@@ -1141,8 +1141,8 @@ def verify_nested_table(name, table_dir, con, want, reference):
     facts["bounds_pyiceberg"] = sorted(their_bounds)
     check(
         their_bounds <= my_bounds,
-        "nest.%s: PyIceberg has bounds we do not: %s"
-        % (name, sorted(their_bounds - my_bounds)),
+        "%s.%s: PyIceberg has bounds we do not: %s"
+        % (ns, name, sorted(their_bounds - my_bounds)),
     )
     return facts
 
@@ -1224,6 +1224,48 @@ def pyiceberg_nested_reference(warehouse, rows):
     # Two appends, as the Mojo writer does, so the file counts line up.
     t.append(pa.table({k: v[:6] for k, v in data.items()}, schema=sa))
     t.append(pa.table({k: v[6:] for k, v in data.items()}, schema=sa))
+    theirs, bounds = _metrics_by_name(t)
+    return theirs, bounds, _counted_metrics(rows, t.schema())
+
+
+def pyiceberg_reference_like(warehouse, table_dir, rows, label):
+    """The same rows, written by PyIceberg into a table with our table's
+    schema, as a metrics yardstick — for tables whose columns PyIceberg can
+    build from plain Python lists (no maps)."""
+    import shutil
+
+    import pyarrow as pa
+    from pyiceberg.catalog.sql import SqlCatalog
+    from pyiceberg.table import StaticTable
+
+    ours = StaticTable.from_metadata("file://" + latest_metadata(table_dir))
+    root = os.path.join(warehouse, label + "ref")
+    os.makedirs(os.path.join(root, "warehouse"), exist_ok=True)
+    cat = SqlCatalog(
+        "ref",
+        **{
+            "uri": "sqlite:///" + os.path.join(root, "catalog.db"),
+            "warehouse": "file://" + os.path.join(root, "warehouse"),
+        },
+    )
+    try:
+        cat.create_namespace("ref")
+    except Exception:
+        pass
+    try:
+        cat.drop_table("ref." + label)
+    except Exception:
+        pass
+    shutil.rmtree(os.path.join(root, "warehouse", "ref", label), ignore_errors=True)
+    t = cat.create_table("ref." + label, schema=ours.schema())
+    sa = t.schema().as_arrow()
+    data = {
+        f.name: pa.array([r[f.name] for r in rows], type=sa.field(f.name).type)
+        for f in t.schema().fields
+    }
+    half = len(rows) // 2
+    t.append(pa.table({k: v[:half] for k, v in data.items()}, schema=sa))
+    t.append(pa.table({k: v[half:] for k, v in data.items()}, schema=sa))
     theirs, bounds = _metrics_by_name(t)
     return theirs, bounds, _counted_metrics(rows, t.schema())
 
@@ -1929,6 +1971,42 @@ def main():
             except Exception as e:
                 failures.append("nest.%s: %s" % (name, e))
                 print("FAIL nest.%s: %s: %s" % (name, type(e).__name__, e))
+
+    # `lists.*`: list<primitive> columns built by ColumnBuilder, not JSON.
+    lists = os.path.join(warehouse, "lists")
+    rows_json = os.path.join(lists, "rows.json")
+    if os.path.isdir(lists) and os.path.exists(rows_json):
+        with open(rows_json) as fh:
+            rows = json.load(fh)
+        want = {r["id"]: {k: v for k, v in r.items() if k != "id"} for r in rows}
+        names = sorted(
+            n for n in os.listdir(lists)
+            if os.path.isdir(os.path.join(lists, n, "metadata"))
+        )
+        if len(names) < 2:
+            failures.append("lists: %d tables, expected 2" % len(names))
+        reference = None
+        for name in names:
+            table_dir = os.path.join(lists, name)
+            try:
+                if reference is None:
+                    reference = pyiceberg_reference_like(
+                        warehouse, table_dir, rows, "lists"
+                    )
+                report.append(
+                    verify_nested_table(
+                        name, table_dir, con, want, reference, ns="lists"
+                    )
+                )
+                print("ok   lists.%s" % name)
+            except Failure as e:
+                failures.append(str(e))
+                print("FAIL lists.%s: %s" % (name, e))
+            except Exception as e:
+                failures.append("lists.%s: %s" % (name, e))
+                print("FAIL lists.%s: %s: %s" % (name, type(e).__name__, e))
+    else:
+        failures.append("lists: the list tables were never written")
 
     evo = os.path.join(warehouse, "evo")
     if os.path.isdir(evo):

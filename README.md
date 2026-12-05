@@ -305,6 +305,28 @@ _ = tx.commit()
   `identity(addr.city)`, `bucket[4](addr.zip)` — which the spec allows and this
   writer does. `iceberg.batch.NestedBuilder` takes one JSON value per row, so a
   nested batch can be built without laying out offsets by hand.
+- **Lists of primitives** need no JSON: `ColumnBuilder.of(schema, id)` on a
+  `list<string>`, `list<long>`, `list<double>`, … column takes the element's
+  id and `element-required` from the schema, and a row is a whole list —
+  `add_strings`, `add_ints`, `add_floats`, `add_bools`, or `add_datums` for
+  any element type and for null elements (`Datum.none()`); `add_null` is a
+  null list, `add_strings([])` an empty one. `batch_of` takes such a builder
+  beside flat ones. Reading a row back, `strings_at` / `ints_at` /
+  `floats_at` / `bools_at` return `None` for a null list, and `list_at` gives
+  the row's element range in the child array, with each element's validity.
+  For the other nested columns, `from iceberg import ColumnTree,
+  batch_of_columns, NestedBuilder` imports what they need from one place.
+
+  ```mojo
+  var ids = ColumnBuilder.of(schema, 1)
+  var tags = ColumnBuilder.of(schema, 2)      # list<string>
+  ids.add_int(1)
+  tags.add_strings(["mojo", "iceberg"])
+  ids.add_int(2)
+  tags.add_null()
+  var batch = batch_of([ids^, tags^])
+  var row0 = strings_at(batch, 1, 0)          # Optional[List[String]]
+  ```
 - **Statistics.** Read back out of the footer the writer just produced —
   column sizes, value counts, null counts, and Appendix-D lower and upper
   bounds truncated the way `write.metadata.metrics.default`'s `truncate(16)`
@@ -1451,7 +1473,7 @@ pixi run verify-pg-catalog  # the same, over PostgreSQL
 | `iceberg.kernels` | the columnar kernels: `cast_array`, `constant_array`, `filter_array`, `concat_into` |
 | `iceberg.nested` | the same kernels for a struct/list/map tree: `cast_column`, `filter_tree`, `concat_tree`, `cell_json`, `flatten_leaf` |
 | `iceberg.read` | `ScanResult`, `ScanOptions` (`limit`, `lazy`, `prune`, `batch_size`, `num_workers`), `NameMapping`, the metadata columns |
-| `iceberg.batch` | `ColumnBuilder`, `NestedBuilder`, `batch_of`, `batch_of_columns` — Mojo values to an Arrow batch |
+| `iceberg.batch` | `ColumnBuilder` (`list<primitive>` too), `NestedBuilder`, `batch_of`, `batch_of_columns` — Mojo values to an Arrow batch; `list_at`, `strings_at`, `ints_at`, `floats_at`, `bools_at` — a list cell back |
 | `iceberg.write` | `write_data_files`, `WriteOptions`, bound truncation, partition paths |
 | `iceberg.manifest_write` | `write_manifest`, `write_manifest_list`, the per-version Avro schemas |
 | `iceberg.append` | `prepare_append`, `AppendResult`, metadata file naming |
