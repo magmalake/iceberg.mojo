@@ -633,7 +633,7 @@ the S3 test uses a one-second cut with the override.
 
 `ManageSnapshots` records ref changes and commits them as one update —
 `table.manage_snapshots(m)` on a filesystem table, `manage_snapshots(ns,
-name, m)` on `RestCatalog` and `SqlCatalog`:
+name, m)` on `RestCatalog`, `SqlCatalog` and `GlueCatalog`:
 
 ```mojo
 from iceberg.manage_snapshots import ManageSnapshots
@@ -664,7 +664,8 @@ request sends `remove-snapshot-ref` and `set-snapshot-ref`, with
 not exist yet).
 
 `append`, `delete_where` (both modes), `overwrite` and
-`dynamic_partition_overwrite` take an optional `branch`. The new snapshot's
+`dynamic_partition_overwrite` take an optional `branch` (and so do `update`,
+`merge`, `commit_append` and `commit_planned` on the catalogs). The new snapshot's
 parent is that branch's head, only that ref moves, and validation and the
 manifests carried forward come from the branch's state; a branch that does
 not exist yet is created from the table's current state, as Java's
@@ -1088,7 +1089,10 @@ PyIceberg's own SigV4 REST client also pass). Glue itself has not been called.
 HTTPS, SigV4 for service `glue` — with the surface of the other catalogs:
 namespaces (Glue databases, one level deep) with properties, list, load,
 create, drop, rename, and the same commit operations (`append`,
-`delete_where`, `overwrite`, `dynamic_partition_overwrite`, `update_schema`, `update_spec`).
+`delete_where`, `overwrite`, `dynamic_partition_overwrite`, `update`, `merge`,
+`update_schema`, `update_spec`), each of the writes with an optional
+`branch=`, and branches and tags with `manage_snapshots` (see
+[Branches and tags](#branches-and-tags)).
 
 ```mojo
 from iceberg.catalog.glue import GlueCatalog
@@ -1119,7 +1123,8 @@ then `AWS_*`.
 
 **Not verified against AWS.** `tests/glue_server.py` is the Glue the tests
 use: it verifies each request's SigV4 signature, enforces `VersionId`, pages
-two results at a time and has rigged conflict and applied-then-500 tables.
+two results at a time and has rigged conflict and applied-then-500 tables;
+the branch and tag tests the other catalogs have run against it too.
 `pixi run verify-glue-catalog` (gate (q′), in CI) points PyIceberg's own
 `GlueCatalog` — boto3 with `glue.endpoint` — at the same mock and has both
 implementations read and commit to the same tables in turn.
