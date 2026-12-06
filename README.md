@@ -867,11 +867,18 @@ ZSTD, the column's field id, the snapshot, and the `ndv` property.
 DataSketches theta sketch — MurmurHash3 x64 128 with the default seed 9001,
 the QuickSelect update sketch at k = 4096, union, and the compact serial
 version 3 layouts (empty, single item, exact, estimation mode) read and
-written. `Table.compute_table_stats(columns)` sketches each column's
+written. The bit-packed serial version 4 that DataSketches writes when asked
+to compress (`serialize(compress=True)` in C++, `toByteArrayCompressed()` in
+Java) is read too, never written: the Puffin blob is version 3. Its tests
+decode fixtures both libraries wrote byte for byte alike
+(`tests/fixtures/theta_v4`, made by `tools/theta_v4/make_fixtures.py`).
+`Table.compute_table_stats(columns)` sketches each column's
 Appendix-D single-value bytes over the current snapshot, as Iceberg's
 `ThetaSketchAgg` hashes them, writes one Puffin statistics file
 (`metadata/<snapshot-id>-<uuid>.stats`) and commits it as that snapshot's
-`statistics`; `RestCatalog.compute_table_stats` sends `set-statistics`.
+`statistics`; `RestCatalog.compute_table_stats` sends `set-statistics`, and
+`SqlCatalog.compute_table_stats` and `GlueCatalog.compute_table_stats`
+commit the same entry through their own swap, retrying a lost race.
 `Table.column_ndv(name)` reads the estimate back — the `ndv` property when it
 is there, the sketch otherwise — and `read_column_sketch` returns the sketch
 to union with another engine's. `expire_snapshots` deletes the statistics
@@ -1238,7 +1245,6 @@ one from the conda `postgresql` package; no Docker).
 | Encryption | Neither Parquet modular encryption nor Iceberg's `encryption-keys` are applied. |
 | A *safe* filesystem commit over an object store | There is no atomic create-if-absent on S3, so two writers can both believe they won. The spec says the same; use a REST catalog. |
 | `remote-signing` delegation | `vended-credentials` is implemented; remote signing is not. |
-| Theta sketches: the bit-packed serial version 4, and statistics through the SQL catalog | Serial version 4 is what datasketches-cpp writes only when asked to compress; Java and Spark write version 3. `compute_table_stats` commits through a filesystem table or a REST catalog. |
 | Inferred variant shredding, nested shredding, and variant bounds | A top-level variant is shredded only to a shape given in a table property; nothing infers one as Java's `write.parquet.shred-variants` does, and variants inside a struct, list or map are written unshredded. The spec's per-path bounds are not written: they need the shredded columns' statistics turned into Variant values under normalized JSON paths, and nothing prunes on a variant to use them. |
 
 ## Performance
