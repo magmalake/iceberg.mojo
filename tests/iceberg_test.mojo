@@ -16029,3 +16029,93 @@ def test_isolation_matches_java() raises:
         print("  ", mismatches[k])
     assert_equal(checked, len(rows), "every case ran")
     assert_equal(len(mismatches), 0, "cases that differ from the fixture")
+
+
+# ── Spark-written tables (tools/spark_oracle) ──────────────────────────────
+from iceberg.stats import read_column_sketch
+
+comptime SPARK_FIXTURES = FIXTURES + "/spark"
+
+
+def _spark_fixture(name: String) raises -> Table:
+    """A table Spark 4.1 and Iceberg 1.12 wrote at the neutral location
+    `expected.json` records, read from tests/fixtures/spark."""
+    var want = parse_json(read_file(SPARK_FIXTURES + "/expected.json"))
+    var io = FileIO.local()
+    io.rebase(want.req_string(want.root, "warehouse"), SPARK_FIXTURES)
+    return Table.load(SPARK_FIXTURES + "/" + name, io^)
+
+
+def _same_json(got: String, want: String) raises -> Bool:
+    """Equal as JSON values: both through our parser and printer, so that
+    Spark's `1.0E300` and our `1e+300` agree."""
+    return parse_json(got).dump_root() == parse_json(want).dump_root()
+
+
+def test_spark_shredded_variant_table_reads_as_spark_reads_it() raises:
+    """A v3 table Spark wrote with `write.parquet.shred-variants`: the
+    top-level variant shredded (int64, string, double and list paths, the
+    rest in the residual value), variants in a struct and a list, and a
+    row deleted by a deletion vector. Every cell is what Spark read."""
+    var t = _spark_fixture(String("variant_shredded"))
+    var want = parse_json(read_file(SPARK_FIXTURES + "/expected.json"))
+    var rows_node = want.get(want.root, "variant_shredded")
+    var rows = t.scan().to_table()
+    assert_equal(rows.num_rows(), want.size(rows_node))
+    var by_id = Dict[Int64, Int]()
+    for r in range(rows.num_rows()):
+        by_id[rows.value(r, 0).i] = r
+    for k in range(want.size(rows_node)):
+        var w = want.at(rows_node, k)
+        var id = want.req_int(w, "id")
+        assert_true(id in by_id, "missing id " + String(id))
+        var r = by_id[id]
+        var label = "id " + String(id)
+        var v = want.get(w, "v")
+        if want.is_null(v):
+            assert_false(rows.value(r, 1).valid, label + ": v")
+        else:
+            assert_true(_same_json(rows.cell(r, 1), want.as_string(v)), label)
+        if want.as_bool(want.get(w, "s_null")):
+            assert_false(rows.value(r, 2).valid, label + ": s")
+        else:
+            var s = parse_json(rows.cell(r, 2))
+            var inner = want.get(w, "inner")
+            if want.is_null(inner):
+                assert_true(s.is_null(s.get(s.root, "inner")), label)
+            else:
+                assert_equal(
+                    s.dump(s.get(s.root, "inner")),
+                    parse_json(want.as_string(inner)).dump_root(),
+                    label + ": s.inner",
+                )
+            assert_equal(
+                s.dump(s.get(s.root, "n")),
+                want.dump(want.get(w, "n")),
+                label + ": s.n",
+            )
+        var l = want.get(w, "l")
+        if want.is_null(l):
+            assert_false(rows.value(r, 3).valid, label + ": l")
+        else:
+            assert_true(_same_json(rows.cell(r, 3), want.as_string(l)), label)
+
+
+def test_spark_theta_statistics_decode_to_sparks_estimates() raises:
+    """Statistics Spark's `compute_table_stats` wrote: `column_ndv` is its
+    `ndv` and our decoder reports Java's estimate, retained count and theta,
+    for an estimation-mode long (Spark's Alpha sketch), a string, a date, a
+    decimal and a uuid (which Spark hashes as text)."""
+    var t = _spark_fixture(String("theta"))
+    var want = parse_json(read_file(SPARK_FIXTURES + "/expected.json"))
+    var theta = want.get(want.root, "theta")
+    assert_equal(want.size(theta), 5)
+    for k in range(want.size(theta)):
+        var name = want.key_at(theta, k)
+        var w = want.at(theta, k)
+        assert_equal(t.column_ndv(name), want.req_int(w, "ndv"), name)
+        var c = read_column_sketch(t.io, t.metadata, name)
+        assert_equal(c.num_retained(), Int(want.req_int(w, "retained")), name)
+        assert_equal(Int64(c.theta), want.req_int(w, "theta"), name)
+        var est = Float64(want.req_string(w, "estimate"))
+        assert_true(abs(c.estimate() - est) <= est * 1e-12, name)
