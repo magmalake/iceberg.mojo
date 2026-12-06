@@ -12,7 +12,8 @@ that refusal so a PyIceberg that learns the type is noticed.
    namespace from `var/rows.json`: a variant at the top level, inside a
    struct and as a list element, appended twice (`plain_v3`), then with two
    rows deleted by a deletion vector (`mor_v3`) and by a copy-on-write
-   rewrite (`cow_v3`). DuckDB's `iceberg_scan` must read every cell as the
+   rewrite (`cow_v3`), and with the top-level variant written shredded
+   (`shred_v3`). DuckDB's `iceberg_scan` must read every cell as the
    JSON it was written from, null cells and variant nulls included. Each data
    file is also read with DuckDB's Parquet reader, and its schema must carry
    the `VARIANT` annotation on the group that holds the field id, with
@@ -126,7 +127,8 @@ def verify_ours(warehouse, con):
     with open(os.path.join(ns, "rows.json")) as fh:
         rows = {r["id"]: r for r in json.load(fh)}
     report = []
-    for name, deleted in (("plain_v3", ()), ("mor_v3", (1, 6)), ("cow_v3", (1, 6))):
+    for name, deleted in (("plain_v3", ()), ("mor_v3", (1, 6)), ("cow_v3", (1, 6)),
+                          ("shred_v3", ())):
         meta = latest_metadata(os.path.join(ns, name))
         want = {i: r for i, r in rows.items() if i not in deleted}
 
@@ -173,8 +175,27 @@ def verify_ours(warehouse, con):
                   % (name, path, text))
             check("required binary field_id=-1 metadata" in text,
                   "var.%s: metadata must be required binary with no id" % name)
-            check("typed_value" not in text,
-                  "var.%s: written shredded" % name)
+            if name == "shred_v3":
+                # `v` shredded, the variants in `s` and `l` not.
+                tv = [c.path for c in pq.ParquetFile(path).schema
+                      if "typed_value" in c.path]
+                check(len(tv) > 0 and all(p.startswith("v.") for p in tv),
+                      "var.%s: typed_value columns %s" % (name, tv))
+                v = pq.read_table(path, columns=["id", "v"])
+                typed = v.column("v").combine_chunks().field("typed_value")
+                a = typed.field("a").field("typed_value")
+                ids = v.column("id").to_pylist()
+                got_a = {ids[r]: a[r].as_py() for r in range(len(ids))
+                         if a[r].is_valid}
+                want_a = {i: rows[i]["v"]["a"] for i in ids
+                          if isinstance(rows[i]["v"], dict)
+                          and isinstance(rows[i]["v"].get("a"), int)}
+                check(got_a == want_a,
+                      "var.%s: v.typed_value.a holds %s, expected %s"
+                      % (name, got_a, want_a))
+            else:
+                check("typed_value" not in text,
+                      "var.%s: written shredded" % name)
             for i, vj, vnull in con.execute(
                 "SELECT id, v::JSON, v IS NULL FROM read_parquet(?)", [path]
             ).fetchall():

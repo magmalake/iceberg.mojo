@@ -27,10 +27,23 @@ the spec allows any type there.
 from parquet import RecordBatch
 from parquet.arrow import (
     AT_BINARY,
+    AT_BOOL,
+    AT_DATE32,
+    AT_FLOAT32,
+    AT_FLOAT64,
+    AT_INT32,
+    AT_INT64,
     AT_STRUCT,
+    AT_TIME64,
+    AT_UTF8,
+    TU_MICRO,
+    TU_NANO,
     ArrayArena,
     ArrayData,
     ArrowType,
+    at_decimal,
+    at_fixed,
+    at_timestamp,
     bit_set,
 )
 from parquet.variant import VARIANT_EXTENSION, variant_from_json
@@ -39,6 +52,7 @@ from parquet.variant_arrow import (
     variant_bytes_at,
     variant_json_at,
 )
+from parquet.variant_shred import VariantShredding
 
 from .kernels import cast_array
 from .schema import Schema
@@ -324,3 +338,155 @@ def variant_json(batch: RecordBatch, column: Int, row: Int) raises -> String:
     """Row `row` of variant column `column` as JSON text (`null` when the
     cell is null)."""
     return variant_cell_json(batch.arena, batch.roots[column], row)
+
+
+# ── shredding shapes ────────────────────────────────────────────────────────
+def _shred_primitive(name: String) raises -> ArrowType:
+    """The Arrow type a shredded Iceberg primitive is written as."""
+    if name == "boolean":
+        return ArrowType(AT_BOOL)
+    if name == "int":
+        return ArrowType(AT_INT32)
+    if name == "long":
+        return ArrowType(AT_INT64)
+    if name == "float":
+        return ArrowType(AT_FLOAT32)
+    if name == "double":
+        return ArrowType(AT_FLOAT64)
+    if name == "date":
+        return ArrowType(AT_DATE32)
+    if name == "time":
+        var t = ArrowType(AT_TIME64)
+        t.unit = TU_MICRO
+        return t^
+    if name == "timestamp":
+        return at_timestamp(TU_MICRO, String(""))
+    if name == "timestamptz":
+        return at_timestamp(TU_MICRO, String("UTC"))
+    if name == "timestamp_ns":
+        return at_timestamp(TU_NANO, String(""))
+    if name == "timestamptz_ns":
+        return at_timestamp(TU_NANO, String("UTC"))
+    if name == "string":
+        return ArrowType(AT_UTF8)
+    if name == "binary":
+        return ArrowType(AT_BINARY)
+    if name == "uuid":
+        var t = at_fixed(16)
+        t.extension = String("arrow.uuid")
+        return t^
+    raise Error("iceberg: '" + name + "' cannot be shredded from a variant")
+
+
+struct _ShapeParser[o: ImmOrigin]:
+    var text: Span[UInt8, Self.o]
+    var pos: Int
+
+    def __init__(out self, text: Span[UInt8, Self.o]):
+        self.text = text
+        self.pos = 0
+
+    def fail(self, what: String) -> Error:
+        return Error(
+            "iceberg: variant shredding shape, at byte "
+            + String(self.pos)
+            + ": "
+            + what
+        )
+
+    def skip_ws(mut self):
+        while self.pos < len(self.text) and (
+            self.text[self.pos] == 0x20 or self.text[self.pos] == 0x09
+        ):
+            self.pos += 1
+
+    def word(mut self) -> String:
+        """Up to the next `<`, `>`, `,`, `:`, `(` or `)`, trimmed."""
+        self.skip_ws()
+        var start = self.pos
+        while self.pos < len(self.text):
+            var c = self.text[self.pos]
+            if (
+                c == UInt8(ord("<"))
+                or c == UInt8(ord(">"))
+                or c == UInt8(ord(","))
+                or c == UInt8(ord(":"))
+                or c == UInt8(ord("("))
+                or c == UInt8(ord(")"))
+            ):
+                break
+            self.pos += 1
+        var end = self.pos
+        while end > start and (
+            self.text[end - 1] == 0x20 or self.text[end - 1] == 0x09
+        ):
+            end -= 1
+        return String(StringSpan(unsafe_from_utf8=self.text[start:end]))
+
+    def expect(mut self, c: StringSpan) raises:
+        self.skip_ws()
+        if self.pos >= len(self.text) or self.text[self.pos] != c.as_bytes()[0]:
+            raise self.fail("expected '" + String(c) + "'")
+        self.pos += 1
+
+    def peek(mut self) -> UInt8:
+        self.skip_ws()
+        if self.pos >= len(self.text):
+            return 0
+        return self.text[self.pos]
+
+    def shape(mut self, depth: Int) raises -> VariantShredding:
+        if depth > 64:
+            raise self.fail("nested too deeply")
+        var name = self.word()
+        if name == "struct":
+            self.expect("<")
+            var names = List[String]()
+            var fields = List[VariantShredding]()
+            while True:
+                var field = self.word()
+                if field.byte_length() == 0:
+                    raise self.fail("a field needs a name")
+                self.expect(":")
+                names.append(field^)
+                fields.append(self.shape(depth + 1))
+                if self.peek() == UInt8(ord(",")):
+                    self.pos += 1
+                    continue
+                self.expect(">")
+                break
+            return VariantShredding.object(names, fields)
+        if name == "list":
+            self.expect("<")
+            var element = self.shape(depth + 1)
+            self.expect(">")
+            return VariantShredding.array(element)
+        if name == "decimal":
+            self.expect("(")
+            var p = self.word()
+            self.expect(",")
+            var sc = self.word()
+            self.expect(")")
+            try:
+                return VariantShredding.primitive(at_decimal(Int(p), Int(sc)))
+            except e:
+                raise self.fail(String(e))
+        if name.byte_length() == 0:
+            raise self.fail("expected a type")
+        return VariantShredding.primitive(_shred_primitive(name))
+
+
+def parse_variant_shredding(text: String) raises -> VariantShredding:
+    """A shredding shape spelt with Iceberg's type names:
+    `struct<name: type, ...>` for an object's fields, `list<type>` for an
+    array's elements, and a primitive — `boolean`, `int`, `long`, `float`,
+    `double`, `decimal(P, S)` (P from 19), `date`, `time`, `timestamp`,
+    `timestamptz`, `timestamp_ns`, `timestamptz_ns`, `string`, `binary`,
+    `uuid`. For example `struct<id: long, tags: list<string>>`. Field names
+    cannot contain `<`, `>`, `,`, `:`, `(` or `)`."""
+    var p = _ShapeParser(text.as_bytes())
+    var out = p.shape(0)
+    p.skip_ws()
+    if p.pos != len(p.text):
+        raise p.fail("trailing characters")
+    return out^

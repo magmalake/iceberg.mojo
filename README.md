@@ -186,7 +186,7 @@ self-checked — the expected values come from them, never from this code. See
 | **(w)** PyIceberg **appends to a table we deleted from**, and we read the result | PyIceberg | ✅ 2 tables, 14 + 3 = 17 rows, our deletes still applied |
 | **(x′)** Nested columns **we write** — rows, and per-leaf metrics | PyIceberg **and** DuckDB, against the JSON the writer was fed | ✅ **4 / 4 tables** (v2, v3, `identity(addr.city)`, `bucket[4](addr.zip)`), 12 rows each, cell-exact both ways; `value_counts` and `null_value_counts` for all **8 nested leaves** equal to the level records the rows imply |
 | **(x″)** Delete and overwrite on a nested table | itself, cell by cell, before and after | ✅ a v3 **deletion vector** and a **copy-on-write rewrite** over struct + list + map columns leave every surviving row byte-identical; `overwrite`, `identity(addr.city)` and `bucket[4](addr.zip)` all round-trip |
-| **(x‴)** `variant` columns **we write** (v3), and a variant table **DuckDB** wrote, read here | DuckDB 1.5.5 (`iceberg_scan` and `read_parquet`) and fastavro; PyIceberg 0.11.1 has no variant type and refuses the metadata | ✅ 3 tables of ours (top level, in a struct, as a list element; a deletion vector and a copy-on-write rewrite) read by DuckDB as the JSON they were written from, with counts and no bounds in the manifests; DuckDB's own table — **shredded** files and a deletion vector of its own — read here as DuckDB reads it (`tools/verify_variant.py`) |
+| **(x‴)** `variant` columns **we write** (v3), and a variant table **DuckDB** wrote, read here | DuckDB 1.5.5 (`iceberg_scan` and `read_parquet`) and fastavro; PyIceberg 0.11.1 has no variant type and refuses the metadata | ✅ 3 tables of ours (top level, in a struct, as a list element; a deletion vector and a copy-on-write rewrite) read by DuckDB as the JSON they were written from, with counts and no bounds in the manifests; DuckDB's own table — **shredded** files and a deletion vector of its own — read here as DuckDB reads it; a 4th table of ours with `v` written **shredded**, read by DuckDB the same way and its `typed_value` columns checked with pyarrow (`tools/verify_variant.py`) |
 | **(y)** A nested scan over the **Arrow C Data Interface** | `pyarrow.Array._import_from_c` | ✅ **20 columns** across 4 tables imported into pyarrow and equal to PyIceberg's own read — structs, lists and maps with their children |
 | **(z)** Metadata tables — `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests`, `files` | PyIceberg `table.inspect` | ✅ **72 / 72** (12 tables × 6), column by column: name, Arrow type, nullability and every cell |
 | **(z′)** Branches and tags **we make and write to** — ref types, snapshots, retention, each ref's rows; and refs **PyIceberg** made, read by us | PyIceberg **and** DuckDB | ✅ **2 / 2 tables** (v2, v3) with 6 refs each after an expiry; 3 PyIceberg refs over the filesystem and 3 over the SQL catalog read back alike |
@@ -933,11 +933,23 @@ parquet.mojo does the encoding; this library maps the Iceberg type onto it:
   added later is null in older files. A predicate *on* a variant is
   refused, and nothing prunes by one.
 - **Writing.** Appends, overwrites and copy-on-write deletes write it
-  **unshredded**. `NestedBuilder` takes one JSON value per row (a JSON
+  **unshredded** by default. `NestedBuilder` takes one JSON value per row (a JSON
   `null` is a null cell; a `null` inside an object or array is a variant
   null), and a column built with parquet.mojo's `VariantColumnBuilder`
   appends as it is. The manifest gets the column's size and its value and
   null counts, and no bounds.
+- **Shredding on write** is opt-in per top-level column, with the table
+  property `write.parquet.variant-shredding.<column>` set to a shape in
+  Iceberg's type names, such as `struct<kind: string, at: list<long>>`
+  (`struct<…>` for object fields, `list<…>` for array elements, and
+  `boolean`, `int`, `long`, `float`, `double`, `decimal(P, S)` with P from
+  19, `date`, `time`, `timestamp[tz][_ns]`, `string`, `binary`, `uuid`).
+  Every file written from then on — appends, overwrites, copy-on-write
+  rewrites — shreds that column; parquet.mojo puts values of the shape's
+  types into `typed_value` and leaves the rest in `value`. This is not an
+  Iceberg property: Java's `write.parquet.shred-variants` infers the shape,
+  which is not implemented here. Variants inside a struct, list or map are
+  not shredded, and the manifest still gets no per-path bounds.
 - **Output.** `cell`, `to_json`, `to_csv` and `iceberg-mojo cat` print a
   variant as its JSON value; `variant_at` / `variant_json` read one cell of
   a batch back, and `iceberg-mojo inspect` spells the type
@@ -1217,7 +1229,7 @@ one from the conda `postgresql` package; no Docker).
 | A *safe* filesystem commit over an object store | There is no atomic create-if-absent on S3, so two writers can both believe they won. The spec says the same; use a REST catalog. |
 | `remote-signing` delegation | `vended-credentials` is implemented; remote signing is not. |
 | Theta sketches: the bit-packed serial version 4, and statistics through the SQL catalog | Serial version 4 is what datasketches-cpp writes only when asked to compress; Java and Spark write version 3. `compute_table_stats` commits through a filesystem table or a REST catalog. |
-| Shredding a `variant` on write, and variant bounds | Variant columns are written unshredded and read shredded or not. Shredding needs a per-column choice of which fields to pull out, and the spec's per-path variant bounds only pay off once they are; nothing prunes on a variant until then. |
+| Inferred variant shredding, nested shredding, and variant bounds | A top-level variant is shredded only to a shape given in a table property; nothing infers one as Java's `write.parquet.shred-variants` does, and variants inside a struct, list or map are written unshredded. The spec's per-path bounds are not written: they need the shredded columns' statistics turned into Variant values under normalized JSON paths, and nothing prunes on a variant to use them. |
 
 ## Performance
 
