@@ -12,6 +12,11 @@ statistics file, for Apache DataSketches and PyIceberg to check.
     theta-tool table <warehouse>                 write db.typed, compute its
                                                  stats, print its metadata
                                                  location
+    theta-tool ndv <table> <column>...           per column: `column_ndv`,
+                                                 then the estimate, retained
+                                                 count and theta of the
+                                                 sketch decoded from the
+                                                 table's statistics file
 
 Every value is fed the way a table column's is: its Appendix-D bytes (eight
 little-endian bytes for a long, UTF-8 for a string), which is also what
@@ -23,9 +28,10 @@ from std.sys import argv
 from parquet import RecordBatch
 
 from iceberg.batch import ColumnBuilder, batch_of
-from iceberg.catalog.filesystem import FilesystemCatalog
+from iceberg.catalog.filesystem import FilesystemCatalog, Table
 from iceberg.io import FileIO
 from iceberg.schema import Schema
+from iceberg.stats import read_column_sketch
 from iceberg.theta import CompactThetaSketch, ThetaSketch, theta_union
 from iceberg.values import Datum
 
@@ -59,7 +65,9 @@ comptime TYPED_SCHEMA = String(
     '{"id":8,"name":"b","required":false,"type":"boolean"},'
     '{"id":9,"name":"ts","required":false,"type":"timestamp"},'
     '{"id":10,"name":"bin","required":false,"type":"binary"},'
-    '{"id":11,"name":"u","required":false,"type":"uuid"}]}'
+    '{"id":11,"name":"u","required":false,"type":"uuid"},'
+    '{"id":12,"name":"tz","required":false,"type":"timestamptz"},'
+    '{"id":13,"name":"fx","required":false,"type":"fixed[4]"}]}'
 )
 
 
@@ -68,13 +76,13 @@ def _typed_batch(schema: Schema, start: Int, n: Int) raises -> RecordBatch:
     at a few dozen to a few thousand distinct values, nulls and empty strings
     among them."""
     var c = List[ColumnBuilder]()
-    for id in range(1, 12):
+    for id in range(1, 14):
         c.append(ColumnBuilder.of(schema, id))
     for k in range(n):
         var i = start + k
         c[0].add(Datum.long_(Int64(i)))
         if i % 11 == 0:
-            for j in range(1, 11):
+            for j in range(1, 13):
                 c[j].add_null()
             continue
         c[1].add(Datum.int_(Int64((i % 500) - 250)))
@@ -98,6 +106,15 @@ def _typed_batch(schema: Schema, start: Int, n: Int) raises -> RecordBatch:
         for z in range(16):
             uu.append(UInt8((i % 64) * 3 + z))
         c[10].add(Datum.uuid_(uu^))
+        c[11].add(
+            Datum.integral(
+                c[11].kind, Int64(1600000000000000 + (i % 1300) * 13)
+            )
+        )
+        var fx = List[UInt8]()
+        for z in range(4):
+            fx.append(UInt8((i * 7 + z) % 37))
+        c[12].add(Datum.fixed_(fx^))
     return batch_of(c)
 
 
@@ -145,5 +162,17 @@ def main() raises:
             _ = t.append(batches)
         _ = t.compute_table_stats()
         print(t.metadata_location)
+    elif cmd == "ndv":
+        var t = Table.load_local(String(args[2]))
+        for k in range(3, len(args)):
+            var name = String(args[k])
+            var c = read_column_sketch(t.io, t.metadata, name)
+            print(
+                name,
+                t.column_ndv(name),
+                c.estimate(),
+                c.num_retained(),
+                c.theta,
+            )
     else:
         raise Error("theta-tool: unknown command " + cmd)

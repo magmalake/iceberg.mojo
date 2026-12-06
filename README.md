@@ -878,11 +878,18 @@ to union with another engine's. `expire_snapshots` deletes the statistics
 file of a snapshot it expires. `pixi run verify-theta` checks the bytes,
 estimates and unions both ways against DataSketches' own Python bindings,
 the hashes against `mmh3` and PyIceberg's single-value serialization, and
-has PyIceberg and DuckDB read the table after the commit. Not checked:
-Spark or Trino reading our file, or us reading theirs (no JVM here). Spark
+has PyIceberg and DuckDB read the table after the commit. `pixi run
+spark-oracle` (local, needs a JDK; see [Checking against
+Spark](#checking-against-spark)) has Spark 4.1 and Iceberg 1.12 read our
+statistics file — Spark's optimizer plans with our `ndv` — and checks that
+`compute_table_stats` in Spark sketches the same hashes for every column
+type, and that we decode the sketches Spark writes to Java's estimates. Spark
 builds its sketches with the Alpha update algorithm rather than QuickSelect,
 so in estimation mode its bytes differ from ours while the format, and the
-union, are the same.
+union, are the same. One real difference: Spark hashes a **uuid** column as
+its 36-character text (its aggregate takes the Iceberg type from the Spark
+column type, a string), where the spec, and we, use the 16 bytes; the ndv of
+either is right, but a uuid sketch of ours and one of Spark's do not union.
 
 ### Metadata tables
 
@@ -950,6 +957,9 @@ parquet.mojo does the encoding; this library maps the Iceberg type onto it:
   Iceberg property: Java's `write.parquet.shred-variants` infers the shape,
   which is not implemented here. Variants inside a struct, list or map are
   not shredded, and the manifest still gets no per-path bounds.
+- **Checked against** DuckDB 1.5.5 both ways (`pixi run verify-writes`)
+  and Spark 4.1 with Iceberg 1.12 both ways, shredded and not (`pixi run
+  spark-oracle`); a shredded table Spark wrote is a test fixture.
 - **Output.** `cell`, `to_json`, `to_csv` and `iceberg-mojo cat` print a
   variant as its JSON value; `variant_at` / `variant_json` read one cell of
   a batch back, and `iceberg-mojo inspect` spells the type
@@ -1673,7 +1683,26 @@ pixi run profile           # per-stage profile of a scan: where the time goes
 pixi run verify-writes     # writes 10 tables; PyIceberg and DuckDB read them
 pixi run verify-sql-catalog # SqlCatalog vs PyIceberg's, both directions
 pixi run verify-pg-catalog  # the same, over PostgreSQL
+pixi run spark-oracle      # theta stats and variants against Spark (local)
 ```
+
+### Checking against Spark
+
+`pixi run spark-oracle` checks theta statistics and variant columns against
+Spark 4.1.4 with the Java Iceberg runtime 1.12.0, in both directions. It is
+not part of CI, which has no JVM. It needs a JDK 17+ (`java` on `PATH` or
+`JAVA_HOME`) and `uv`. On its first run it downloads the Spark binary
+distribution from the Apache archive and the `iceberg-spark-runtime` jar from
+Maven Central, checks their checksums, and keeps them in
+`$SPARK_ORACLE_HOME` (default `build/spark-oracle`), outside git. Spark reads
+our tables by their metadata file and writes its own into a Hadoop catalog
+under `build/spark-oracle-work`. Each check prints `ok` or `FAIL`, and the
+exit status is the verdict. `tools/spark_oracle/spark_oracle.py` describes
+the four checks.
+
+`pixi run spark-oracle --fixtures tests/fixtures/spark` also regenerates the
+two small Spark-written tables in `tests/fixtures/spark`. The test suite
+reads them, so CI still checks that we read Spark's files.
 
 ## API
 
