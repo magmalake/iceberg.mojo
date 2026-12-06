@@ -141,6 +141,10 @@ verify-writes = { cmd = "bash tools/verify_writes.sh" }
 # Python bindings (bytes, estimates, unions, both ways), mmh3, PyIceberg and
 # DuckDB. Needs `uv`, like verify-writes. See tools/verify_theta.py.
 verify-theta = { cmd = "bash tools/verify_theta.sh" }
+# Theta statistics and variant columns against Spark 4.1 with the Java
+# Iceberg runtime, both ways. Local only (CI has no JVM): needs a JDK 17+ and
+# `uv`, and downloads Spark once. See tools/spark_oracle/run.sh.
+spark-oracle = { cmd = "bash tools/spark_oracle/run.sh" }
 # The SQL catalog's parity gate, both directions against PyIceberg's own
 # `SqlCatalog` over the same sqlite file. See tools/verify_sql_catalog.py.
 verify-sql-catalog = { cmd = "bash tools/verify_sql_catalog.sh" }

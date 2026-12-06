@@ -1,0 +1,112 @@
+{
+ "generator": "tools/spark_oracle/spark_oracle.py --fixtures",
+ "iceberg": "1.12.0",
+ "spark": "4.1.4",
+ "theta": {
+  "d": {
+   "estimate": "50.0",
+   "ndv": 50,
+   "retained": 50,
+   "theta": 9223372036854775807
+  },
+  "dec": {
+   "estimate": "700.0",
+   "ndv": 700,
+   "retained": 700,
+   "theta": 9223372036854775807
+  },
+  "id": {
+   "estimate": "9913.821776149132",
+   "ndv": 9913,
+   "retained": 4082,
+   "theta": 3797708442269946368
+  },
+  "s": {
+   "estimate": "300.0",
+   "ndv": 300,
+   "retained": 300,
+   "theta": 9223372036854775807
+  },
+  "u": {
+   "estimate": "80.0",
+   "ndv": 80,
+   "retained": 80,
+   "theta": 9223372036854775807
+  }
+ },
+ "variant_shredded": [
+  {
+   "id": 0,
+   "inner": "[1,2]",
+   "l": "[{\"x\":1},null,\"two\"]",
+   "n": 7,
+   "s_null": false,
+   "v": "{\"a\":1,\"b\":\"x\",\"c\":{\"d\":1.5},\"tags\":[\"p\",\"q\"]}"
+  },
+  {
+   "id": 1,
+   "inner": "\"in\"",
+   "l": "[]",
+   "n": null,
+   "s_null": false,
+   "v": "{\"a\":300,\"b\":\"y\",\"c\":{\"d\":-2.25,\"e\":null},\"tags\":[]}"
+  },
+  {
+   "id": 2,
+   "inner": null,
+   "l": null,
+   "n": null,
+   "s_null": true,
+   "v": "{\"a\":70000,\"b\":\"\",\"c\":{},\"m\":1,\"tags\":[\"r\"]}"
+  },
+  {
+   "id": 4,
+   "inner": "{\"k\":{}}",
+   "l": "[[],{}]",
+   "n": 4,
+   "s_null": false,
+   "v": null
+  },
+  {
+   "id": 5,
+   "inner": "-128",
+   "l": "[true]",
+   "n": 5,
+   "s_null": false,
+   "v": "{\"a\":null,\"b\":\"w\",\"c\":{\"d\":0.0},\"tags\":[null,\"s\"]}"
+  },
+  {
+   "id": 6,
+   "inner": "0.001",
+   "l": "[\"a\",\"b\"]",
+   "n": 6,
+   "s_null": false,
+   "v": "{\"b\":\"only b\",\"m\":[1,2],\"tags\":[\"t\"]}"
+  },
+  {
+   "id": 7,
+   "inner": "true",
+   "l": "[null]",
+   "n": 7,
+   "s_null": false,
+   "v": "{\"a\":-1,\"b\":\"\u00e9 \\\"q\\\"\",\"c\":{\"d\":1.0E300},\"tags\":[\"u\",\"v\",\"w\"],\"z\":{\"deep\":[{\"k\":1}]}}"
+  },
+  {
+   "id": 8,
+   "inner": "\"\"",
+   "l": "[{\"y\":[]}]",
+   "n": 8,
+   "s_null": false,
+   "v": "{\"a\":2,\"b\":\"a string longer than sixty-four bytes, so not a short string in the encoding\",\"c\":{\"d\":3.5}}"
+  },
+  {
+   "id": 9,
+   "inner": "32767",
+   "l": "[2147483648]",
+   "n": 9,
+   "s_null": false,
+   "v": "{}"
+  }
+ ],
+ "warehouse": "/tmp/iceberg-spark-fixtures/spark"
+}

@@ -18,7 +18,8 @@ independent implementations.
   (or exactly the ones below theta, in estimation mode).
 * **DuckDB** reads the same table.
 
-Nothing here can check Spark or Trino; there is no JVM in this environment.
+Spark and Java Iceberg are checked separately, by `pixi run spark-oracle`
+(tools/spark_oracle/), which needs a JVM.
 """
 
 import json
