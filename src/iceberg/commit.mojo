@@ -148,6 +148,10 @@ struct FileChanges(Copyable, Defaultable, Movable):
     records both). When every path in `removed` has one, the commit skips a
     parent manifest whose partition summaries can't hold any of them instead
     of opening it. A path without one makes it open every manifest."""
+    var added_data_spec_id: Int
+    """The partition spec `added_data` was written with; -1 for the default.
+    Set by a change that is planned once and may be applied to a newer head,
+    whose default spec can have moved on (`iceberg.isolation`)."""
 
     def __init__(out self):
         self.added_data = []
@@ -155,6 +159,7 @@ struct FileChanges(Copyable, Defaultable, Movable):
         self.added_delete_specs = []
         self.removed = []
         self.removed_files = []
+        self.added_data_spec_id = -1
 
     def __init__(out self, *, copy: Self):
         self.added_data = copy.added_data.copy()
@@ -162,6 +167,7 @@ struct FileChanges(Copyable, Defaultable, Movable):
         self.added_delete_specs = copy.added_delete_specs.copy()
         self.removed = copy.removed.copy()
         self.removed_files = copy.removed_files.copy()
+        self.added_data_spec_id = copy.added_data_spec_id
 
     def __init__(out self, *, deinit move: Self):
         self.added_data = move.added_data^
@@ -169,6 +175,7 @@ struct FileChanges(Copyable, Defaultable, Movable):
         self.added_delete_specs = move.added_delete_specs^
         self.removed = move.removed^
         self.removed_files = move.removed_files^
+        self.added_data_spec_id = move.added_data_spec_id
 
     def remove(mut self, file: DataFile, spec_id: Int):
         """Remove `file`, which a plan found under partition spec `spec_id`
@@ -344,10 +351,13 @@ def prepare_commit(
         for k in range(len(files.added_data)):
             added_rows += files.added_data[k].record_count
             added_size += files.added_data[k].file_size_in_bytes
+        var data_spec = spec.copy()
+        if files.added_data_spec_id >= 0:
+            data_spec = metadata.spec_by_id(files.added_data_spec_id)
         var w = write_manifest(
             v,
             schema,
-            spec,
+            data_spec,
             MANIFEST_CONTENT_DATA,
             snapshot_id,
             sequence_number,
@@ -359,7 +369,7 @@ def prepare_commit(
         manifests.append(
             w.to_manifest_file(
                 path,
-                spec.spec_id,
+                data_spec.spec_id,
                 snapshot_id,
                 sequence_number,
                 first_row_id,

@@ -62,6 +62,10 @@ from iceberg.delete import (
     PROP_DELETE_MODE,
     RowDelete,
     delete_mode_of,
+    plan_delete,
+    plan_delete_where,
+    plan_dynamic_partition_overwrite,
+    plan_overwrite,
     plan_row_deletes,
     prepare_delete,
     prepare_delete_from,
@@ -84,6 +88,22 @@ from iceberg.expressions import (
     project_inclusive,
     project_strict,
     rewrite_not,
+)
+from iceberg.isolation import (
+    ISOLATION_SERIALIZABLE,
+    ISOLATION_SNAPSHOT,
+    PROP_DELETE_ISOLATION,
+    PROP_MERGE_ISOLATION,
+    PROP_UPDATE_ISOLATION,
+    VALIDATION_FAILED,
+    ConflictCheck,
+    PlannedChange,
+    apply_planned,
+    delete_isolation_level,
+    is_validation_failure,
+    merge_isolation_level,
+    update_isolation_level,
+    validate_concurrent,
 )
 from iceberg.inspect import METADATA_TABLES, batch_json, metadata_table
 from iceberg.io import FileIO, IOCounts, strip_scheme

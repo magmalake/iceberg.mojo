@@ -22,6 +22,10 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 - `remove_orphan_files` and `iceberg-mojo remove-orphan-files`: delete files under the table location that no retained snapshot or metadata file references, older than three days, as a dry run unless asked (#91).
 - `list<primitive>` columns through `ColumnBuilder` and `batch_of` (`add_strings`, `add_ints`, `add_floats`, `add_bools`, `add_datums`), the readers `list_at`, `strings_at`, `ints_at`, `floats_at`, `bools_at` (#84).
 
+### Changed
+
+- `delete_where` is planned once and checked against concurrent commits at `write.delete.isolation-level` (default `serializable`, so a concurrent append that can match the filter now refuses it); `overwrite` and `dynamic_partition_overwrite` too when given an `isolation_level` (#119).
+
 ### Fixed
 
 - The filesystem catalog creates, commits and loads tables under `s3a://` and `s3n://` warehouses (#135).

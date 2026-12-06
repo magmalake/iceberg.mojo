@@ -45,9 +45,22 @@ from roaring import Bitmap64
 
 from .append import AppendResult
 from .batch import ColumnBuilder
-from .commit import FileChanges, OP_DELETE, OP_OVERWRITE, prepare_commit
+from .commit import (
+    FileChanges,
+    OP_DELETE,
+    OP_OVERWRITE,
+    RemovedFile,
+    prepare_commit,
+)
 from .expressions import ColumnMetrics, parse_filter
 from .io import FileIO, join_path
+from .isolation import (
+    ISOLATION_SERIALIZABLE,
+    ConflictCheck,
+    PlannedChange,
+    delete_isolation_level,
+    parse_isolation_level,
+)
 from .kernels import int_at
 from .manifest import (
     CONTENT_EQUALITY_DELETES,
@@ -406,6 +419,11 @@ def write_position_deletes(
 
     var out = List[DataFile]()
     var counter = 0
+    # `file_path` bounds in full, as Java's `MetricsConfig.forPositionDelete`
+    # keeps them: they are what tells which data files a delete file can
+    # apply to (`iceberg.isolation`), and a truncated path tells nothing.
+    var full_bounds = options.copy()
+    full_bounds.truncate = 0
     for g in range(len(groups)):
         # Sorted by file path, then by position within a file.
         var order = groups[g].copy()
@@ -458,7 +476,7 @@ def write_position_deletes(
         var path = join_path(dir, name)
         io.write_all(path, Span(data))
         var df = data_file_from_parquet(
-            data, path, delete_schema, spec, partitions[g], 0, options
+            data, path, delete_schema, spec, partitions[g], 0, full_bounds
         )
         df.content = CONTENT_POSITION_DELETES
         # A delete file is not sorted by any of the table's sort orders.
@@ -617,11 +635,110 @@ def prepare_delete_from(
 ) raises -> AppendResult:
     """`prepare_delete` with the planning already done — which is what a
     caller that needs the row count before it commits wants."""
+    var planned = _delete_changes(io, metadata, plans, mode, options)
+    return prepare_commit(
+        io,
+        metadata,
+        planned.operation,
+        planned.files.copy(),
+        Dict[String, String](),
+    )
+
+
+def plan_delete(
+    io: FileIO,
+    metadata: TableMetadata,
+    plans: List[RowDelete],
+    filter_dsl: String,
+    mode: String = String(""),
+    isolation_level: String = String(""),
+    options: ScanOptions = ScanOptions(),
+) raises -> PlannedChange:
+    """A `DELETE FROM t WHERE <filter_dsl>` planned (`plan_row_deletes`) on
+    `metadata`'s current snapshot, its files written, ready for
+    `isolation.apply_planned` on that snapshot or a newer one.
+
+    `isolation_level` overrides the table's `write.delete.isolation-level`
+    (`serializable` when unset). The checks are Spark's for a DELETE:
+    copy-on-write as `SparkWrite.CopyOnWriteOperation` sets up
+    `BaseOverwriteFiles`, merge-on-read as `SparkPositionDeltaWrite` sets up
+    `BaseRowDelta`. See `iceberg.isolation`.
+    """
+    var level: String
+    if isolation_level != "":
+        level = parse_isolation_level(isolation_level)
+    else:
+        level = delete_isolation_level(metadata.properties)
+    var chosen = mode
+    if chosen == "":
+        chosen = delete_mode_of(metadata.properties)
+    var planned = _delete_changes(io, metadata, plans, chosen, options)
+    var check = ConflictCheck()
+    check.level = level
+    check.start_at(metadata)
+    check.filter_dsl = filter_dsl
+    # `validateNoConflictingData` / `validateNoConflictingDataFiles`.
+    check.added_data = level == ISOLATION_SERIALIZABLE
+    if chosen == MODE_MERGE_ON_READ:
+        # `validateDataFilesExist`, without `validateDeletedFiles`: a DELETE
+        # skips `delete` snapshots. `validateAddedDVs` on v3.
+        check.required_skip_deletes = True
+        for k in range(len(plans)):
+            if plans[k].whole_file:
+                continue
+            check.required_files.append(plans[k].task.data_file.file_path)
+            if metadata.format_version >= 3:
+                check.dv_files.append(plans[k].task.data_file.file_path)
+    else:
+        # `validateNoConflictingDeletes` on files removed directly:
+        # `validateNoNewDeletesForDataFiles`.
+        for k in range(len(plans)):
+            ref df = plans[k].task.data_file
+            check.replaced_files.append(
+                RemovedFile(
+                    df.file_path, plans[k].task.spec_id, df.partition.copy()
+                )
+            )
+    for k in range(len(planned.files.removed_files)):
+        check.removed_files.append(planned.files.removed_files[k].path)
+    planned.check = check^
+    return planned^
+
+
+def plan_delete_where(
+    io: FileIO,
+    metadata: TableMetadata,
+    filter_dsl: String,
+    mode: String = String(""),
+    isolation_level: String = String(""),
+    options: ScanOptions = ScanOptions(),
+) raises -> PlannedChange:
+    """`plan_row_deletes` then `plan_delete`, on `metadata`'s current
+    snapshot. Raises when the filter matches nothing, as `prepare_delete`
+    does."""
+    var scan = TableScan(metadata.copy(), io.copy())
+    var plans = plan_row_deletes(scan, filter_dsl, options)
+    if len(plans) == 0:
+        raise Error(
+            "iceberg: the filter " + filter_dsl + " matches no live row"
+        )
+    return plan_delete(
+        io, metadata, plans, filter_dsl, mode, isolation_level, options
+    )
+
+
+def _delete_changes(
+    io: FileIO,
+    metadata: TableMetadata,
+    plans: List[RowDelete],
+    mode: String,
+    options: ScanOptions,
+) raises -> PlannedChange:
+    """The files a planned delete writes, and what it adds and removes."""
     var chosen = mode
     if chosen == "":
         chosen = delete_mode_of(metadata.properties)
     var changes = FileChanges()
-    var extra = Dict[String, String]()
     if chosen == MODE_MERGE_ON_READ:
         # Each delete file goes under its data file's spec, which after a
         # partition spec change need not be the default.
@@ -662,11 +779,12 @@ def prepare_delete_from(
                 changes.removed.append(plans[k].superseded[j].file_path)
     else:
         changes.added_data = rewrite_files(io, metadata, plans, options)
+        changes.added_data_spec_id = metadata.default_spec_id
     for k in range(len(plans)):
         if plans[k].whole_file or chosen == MODE_COPY_ON_WRITE:
             changes.remove(plans[k].task.data_file, plans[k].task.spec_id)
     var operation = OP_DELETE if len(changes.added_data) == 0 else OP_OVERWRITE
-    return prepare_commit(io, metadata, operation, changes^, extra^)
+    return PlannedChange(operation, changes^, ConflictCheck())
 
 
 def prepare_overwrite(
@@ -683,6 +801,34 @@ def prepare_overwrite(
     commit, and the spec's scope rules do not let a delete from one commit
     skip data added by the same commit.
     """
+    var planned = plan_overwrite(
+        io, metadata, batches, filter_dsl, String(""), options
+    )
+    return prepare_commit(
+        io, metadata, OP_OVERWRITE, planned.files.copy(), Dict[String, String]()
+    )
+
+
+def plan_overwrite(
+    io: FileIO,
+    metadata: TableMetadata,
+    batches: List[RecordBatch],
+    filter_dsl: String = String('["true"]'),
+    isolation_level: String = String(""),
+    options: ScanOptions = ScanOptions(),
+) raises -> PlannedChange:
+    """`prepare_overwrite`, planned on `metadata`'s current snapshot and its
+    files written, ready for `isolation.apply_planned`.
+
+    With no `isolation_level` nothing is checked, as Spark's overwrite without
+    its `isolation-level` option. With one, the checks are Spark's
+    `OverwriteByFilter` on `BaseOverwriteFiles`: `serializable` refuses a data
+    file added in between that can match the filter; both levels refuse a
+    data file matching it removed, or a delete file matching it added.
+    """
+    var level = String("")
+    if isolation_level != "":
+        level = parse_isolation_level(isolation_level)
     var scan = TableScan(metadata.copy(), io.copy())
     var plans = plan_row_deletes(scan, filter_dsl, options)
     var changes = FileChanges()
@@ -704,9 +850,18 @@ def prepare_overwrite(
             changes.added_data.append(fresh[k].copy())
     if changes.is_empty():
         raise Error("iceberg: an overwrite must add or remove something")
-    return prepare_commit(
-        io, metadata, OP_OVERWRITE, changes^, Dict[String, String]()
-    )
+    changes.added_data_spec_id = metadata.default_spec_id
+    var check = ConflictCheck()
+    if level != "":
+        check.level = level
+        check.start_at(metadata)
+        check.filter_dsl = filter_dsl
+        check.added_data = level == ISOLATION_SERIALIZABLE
+        check.deleted_data = True
+        check.new_deletes = True
+        for k in range(len(changes.removed_files)):
+            check.removed_files.append(changes.removed_files[k].path)
+    return PlannedChange(OP_OVERWRITE, changes^, check^)
 
 
 def prepare_dynamic_partition_overwrite(
@@ -721,6 +876,30 @@ def prepare_dynamic_partition_overwrite(
     whole. A partition the new data does not touch is left alone, which is the
     difference between this and an unfiltered overwrite.
     """
+    var planned = plan_dynamic_partition_overwrite(io, metadata, batches)
+    return prepare_commit(
+        io, metadata, OP_OVERWRITE, planned.files.copy(), Dict[String, String]()
+    )
+
+
+def plan_dynamic_partition_overwrite(
+    io: FileIO,
+    metadata: TableMetadata,
+    batches: List[RecordBatch],
+    isolation_level: String = String(""),
+) raises -> PlannedChange:
+    """`prepare_dynamic_partition_overwrite`, planned on `metadata`'s current
+    snapshot and its files written, ready for `isolation.apply_planned`.
+
+    With no `isolation_level` nothing is checked. With one, the checks are
+    `BaseReplacePartitions`' as Spark's `DynamicOverwrite` turns them on:
+    `serializable` refuses a data file added in between to a replaced
+    partition; both levels refuse a data file removed from one, or a delete
+    file added to one.
+    """
+    var level = String("")
+    if isolation_level != "":
+        level = parse_isolation_level(isolation_level)
     if len(metadata.spec().fields) == 0:
         raise Error(
             "iceberg: dynamic partition overwrite needs a partitioned table"
@@ -738,6 +917,7 @@ def prepare_dynamic_partition_overwrite(
     if len(fresh) == 0:
         raise Error("iceberg: dynamic partition overwrite got no rows")
     var keys = List[String]()
+    var replaced = List[RemovedFile]()
     for k in range(len(fresh)):
         var key = _partition_key(fresh[k].partition)
         var seen = False
@@ -747,9 +927,17 @@ def prepare_dynamic_partition_overwrite(
                 break
         if not seen:
             keys.append(key^)
+            replaced.append(
+                RemovedFile(
+                    String(""),
+                    metadata.default_spec_id,
+                    fresh[k].partition.copy(),
+                )
+            )
 
     var changes = FileChanges()
     changes.added_data = fresh^
+    changes.added_data_spec_id = metadata.default_spec_id
     var scan = TableScan(metadata.copy(), io.copy())
     var tasks = scan.plan_files()
     for k in range(len(tasks)):
@@ -777,9 +965,18 @@ def prepare_dynamic_partition_overwrite(
                 for d in range(len(tasks[k].delete_files)):
                     changes.removed.append(tasks[k].delete_files[d].file_path)
                 break
-    return prepare_commit(
-        io, metadata, OP_OVERWRITE, changes^, Dict[String, String]()
-    )
+    var check = ConflictCheck()
+    if level != "":
+        check.level = level
+        check.start_at(metadata)
+        check.by_partitions = True
+        check.partitions = replaced^
+        check.added_data = level == ISOLATION_SERIALIZABLE
+        check.deleted_data = True
+        check.new_deletes = True
+        for k in range(len(changes.removed_files)):
+            check.removed_files.append(changes.removed_files[k].path)
+    return PlannedChange(OP_OVERWRITE, changes^, check^)
 
 
 # ── equality deletes (v2) ───────────────────────────────────────────────────
