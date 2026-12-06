@@ -10881,6 +10881,160 @@ def scan_memory_check(warehouse: String) raises:
     )
 
 
+# ── shredded variant on write ───────────────────────────────────────────────
+from iceberg.variant import parse_variant_shredding
+from iceberg.write import PROP_VARIANT_SHREDDING_PREFIX
+from parquet.variant_shred import SHRED_ARRAY, SHRED_OBJECT, SHRED_PRIMITIVE
+
+comptime V_SHAPE = String("struct<a: long, ok: boolean, tags: list<string>>")
+
+
+def shredded_variant_table(
+    scenario: String, var properties: Dict[String, String]
+) raises -> Table:
+    """`variant_table` with table properties: the same rows, two appends."""
+    var catalog = fresh_catalog(scenario)
+    var schema = Schema.parse(VARIANT_SCHEMA)
+    var table = catalog.create_table(
+        String("db"),
+        String("t"),
+        schema,
+        PartitionSpec.unpartitioned(),
+        properties^,
+        3,
+    )
+    for b in range(2):
+        var batches = List[RecordBatch]()
+        batches.append(variant_batch(schema, b * 5, 5))
+        var tx = table.new_append()
+        tx.add_batches(batches)
+        _ = tx.commit()
+        table.refresh()
+    return table^
+
+
+def _leaves_of(path: String) raises -> List[String]:
+    var r = ParquetReader.open(strip_scheme(path))
+    var out = List[String]()
+    for k in range(len(r.schema.leaves)):
+        out.append(r.schema.leaves[k].dotted())
+    return out^
+
+
+def test_variant_shredding_shape_parses() raises:
+    var s = parse_variant_shredding(
+        "struct<a: long, tags: list<string>, at: struct<t: timestamptz_ns,"
+        " d: decimal(20, 2)>, u: uuid>"
+    )
+    var root = s.root()
+    assert_equal(s.kinds[root], SHRED_OBJECT)
+    assert_equal(len(s.names[root]), 4)
+    assert_equal(s.names[root][3], "u")
+    assert_equal(s.kinds[s.kids[root][1]], SHRED_ARRAY)
+    var at = s.kids[root][2]
+    assert_equal(s.kinds[at], SHRED_OBJECT)
+    var d = s.kids[at][1]
+    assert_equal(s.kinds[d], SHRED_PRIMITIVE)
+    assert_equal(s.types[d].precision, 20)
+    assert_equal(s.types[d].scale, 2)
+    assert_equal(parse_variant_shredding(" long ").kinds[0], SHRED_PRIMITIVE)
+    for bad in [
+        String("struct<>"),
+        String("list<int"),
+        String("decimal(9, 2)"),
+        String("frob"),
+        String("long long"),
+        String("struct<a: int, a: int>"),
+        String("struct<a int>"),
+    ]:
+        with assert_raises(contains="variant"):
+            _ = parse_variant_shredding(bad)
+
+
+def test_variant_shredded_append_round_trip() raises:
+    """With the shredding property set, `v` is written shredded and every
+    cell reads back as it does unshredded; the metrics are the same; the
+    other variant columns are written as before."""
+    var props = Dict[String, String]()
+    props[PROP_VARIANT_SHREDDING_PREFIX + "v"] = V_SHAPE
+    var table = shredded_variant_table(String("variant_shred"), props^)
+    var cells = variant_cells(table)
+    assert_equal(len(cells), 10)
+    for i in range(10):
+        assert_equal(cells[Int64(i)], _want_variant_row(i), "row " + String(i))
+    var tasks = table.scan().plan_files()
+    assert_equal(len(tasks), 2)
+    for t in range(len(tasks)):
+        ref df = tasks[t].data_file
+        var leaves = _leaves_of(df.file_path)
+        assert_true("v.typed_value.a.typed_value" in leaves)
+        assert_true(
+            "v.typed_value.tags.typed_value.list.element.typed_value" in leaves
+        )
+        # Only the top-level column named is shredded.
+        for k in range(len(leaves)):
+            if leaves[k].startswith("s.") or leaves[k].startswith("l."):
+                assert_false("typed_value" in leaves[k], leaves[k])
+        for k in range(len(df.metrics)):
+            ref m = df.metrics[k]
+            if m.field_id != 2:
+                continue
+            assert_equal(m.value_count, 5)
+            assert_equal(m.null_value_count, 1)
+            assert_false(m.has_lower)
+            assert_false(m.has_upper)
+    # The JSON output, and a filter on another column, see the same values.
+    var rows = table.scan().filter('["=","id",5]').select(["v"]).to_table()
+    assert_equal(rows.to_json(), '[{"v":{"a":5,"ok":true,"tags":["x","y"]}}]')
+
+
+def test_variant_shredding_is_off_by_default() raises:
+    var table = variant_table(String("variant_unshredded"))
+    var tasks = table.scan().plan_files()
+    for t in range(len(tasks)):
+        var leaves = _leaves_of(tasks[t].data_file.file_path)
+        for k in range(len(leaves)):
+            assert_false("typed_value" in leaves[k], leaves[k])
+
+
+def test_variant_shredding_survives_rewrites() raises:
+    """A copy-on-write delete rewrites files with the same properties, so
+    what it writes is shredded too; the rows left read the same."""
+    var props = Dict[String, String]()
+    props[PROP_VARIANT_SHREDDING_PREFIX + "v"] = V_SHAPE
+    var table = shredded_variant_table(String("variant_shred_cow"), props^)
+    _ = table.delete_where('["in","id",[0,6]]', "copy-on-write")
+    table.refresh()
+    var cells = variant_cells(table)
+    assert_equal(len(cells), 8)
+    for i in range(10):
+        if i == 0 or i == 6:
+            continue
+        assert_equal(cells[Int64(i)], _want_variant_row(i), "row " + String(i))
+    var tasks = table.scan().plan_files()
+    for t in range(len(tasks)):
+        var leaves = _leaves_of(tasks[t].data_file.file_path)
+        assert_true("v.typed_value.ok.typed_value" in leaves)
+
+
+def test_variant_shredding_refusals() raises:
+    # A column that is not a variant.
+    var props = Dict[String, String]()
+    props[PROP_VARIANT_SHREDDING_PREFIX + "id"] = String("long")
+    with assert_raises(contains="only a top-level variant column"):
+        _ = shredded_variant_table(String("variant_shred_id"), props^)
+    # A shape that does not parse.
+    var bad = Dict[String, String]()
+    bad[PROP_VARIANT_SHREDDING_PREFIX + "v"] = String("struct<a: frob>")
+    with assert_raises(contains="write.parquet.variant-shredding.v"):
+        _ = shredded_variant_table(String("variant_shred_bad"), bad^)
+    # A column that is not there is ignored.
+    var gone = Dict[String, String]()
+    gone[PROP_VARIANT_SHREDDING_PREFIX + "dropped"] = String("long")
+    var table = shredded_variant_table(String("variant_shred_gone"), gone^)
+    assert_equal(len(variant_cells(table)), 10)
+
+
 def main() raises:
     var args = argv()
     if len(args) >= 3 and args[1] == "--scan-memory":

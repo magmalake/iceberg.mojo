@@ -1275,7 +1275,8 @@ def write_variant_tables(catalog: FilesystemCatalog, warehouse: String) raises:
     """The `var` namespace (v3 only): a `variant` column at the top, in a
     struct and as a list element. `plain_v3` is appended to twice;
     `mor_v3` and `cow_v3` then lose ids 1 and 6 by a deletion vector and by
-    a copy-on-write rewrite."""
+    a copy-on-write rewrite. `shred_v3` is `plain_v3` with the top-level
+    `v` written shredded (`write.parquet.variant-shredding.v`)."""
     var schema = Schema.parse(VARIANT_SCHEMA_JSON)
     var io = FileIO.local()
     io.write_all(
@@ -1286,14 +1287,21 @@ def write_variant_tables(catalog: FilesystemCatalog, warehouse: String) raises:
         String("plain_v3"),
         String("mor_v3"),
         String("cow_v3"),
+        String("shred_v3"),
     ]
     for k in range(len(names)):
+        var props = Dict[String, String]()
+        if names[k] == "shred_v3":
+            props[String("write.parquet.variant-shredding.v")] = String(
+                "struct<a: long, ok: boolean, tags: list<string>,"
+                " nested: struct<deep: string>>"
+            )
         var table = catalog.create_table(
             String("var"),
             names[k],
             schema,
             PartitionSpec.unpartitioned(),
-            Dict[String, String](),
+            props^,
             3,
         )
         for b in range(2):
@@ -1303,7 +1311,7 @@ def write_variant_tables(catalog: FilesystemCatalog, warehouse: String) raises:
             tx.add_batches(batches)
             _ = tx.commit()
             table.refresh()
-        if k > 0:
+        if k == 1 or k == 2:
             var mode = String("merge-on-read") if k == 1 else String(
                 "copy-on-write"
             )

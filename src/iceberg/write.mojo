@@ -29,6 +29,7 @@ from parquet import (
 )
 from parquet.arrow import ArrayArena, ArrayData
 from parquet_full import AllCodecs
+from parquet.variant_shred import VariantShredding, shred_variant
 from parquet.stats import (
     SV_BYTES,
     SV_FLOAT,
@@ -74,6 +75,7 @@ from .types import (
     P_UUID,
 )
 from .util import uuid4, zero_pad
+from .variant import parse_variant_shredding
 from .values import (
     Datum,
     civil_from_days,
@@ -105,6 +107,15 @@ batch by a *row count*. Converting between them means guessing a compression
 ratio before compressing, which would make the setting mean something
 different from what it says, so the byte property is ignored and this one —
 under a name no reader will mistake for the spec's — is honoured instead."""
+comptime PROP_VARIANT_SHREDDING_PREFIX = String(
+    "write.parquet.variant-shredding."
+)
+"""Not an Iceberg property. `write.parquet.variant-shredding.<column>` set to
+a shape such as `struct<id: long, tags: list<string>>` (see
+`iceberg.variant.parse_variant_shredding`) writes the top-level variant
+column `<column>` shredded to that shape. Unset, variants are written
+unshredded. Iceberg Java's `write.parquet.shred-variants` infers a shape from
+the data instead; that is not implemented here."""
 
 
 def codec_value(name: String) raises -> Int32:
@@ -149,6 +160,10 @@ struct WriteOptions(Copyable, Defaultable, Movable):
     """Threads that encode each data file's pages (parquet.mojo's
     `WriterOptions.num_workers`): 1, the default, encodes on the calling
     thread, 0 on every core. The files are the same either way."""
+    var variant_shredding: Dict[String, VariantShredding]
+    """Top-level variant columns to write shredded, by name, each with its
+    shape; empty, the default, writes every variant unshredded. Set from
+    `PROP_VARIANT_SHREDDING_PREFIX` properties."""
 
     def __init__(out self):
         self.codec = String("zstd")
@@ -158,6 +173,7 @@ struct WriteOptions(Copyable, Defaultable, Movable):
         self.use_dictionary = True
         self.truncate = DEFAULT_METRICS_TRUNCATE
         self.num_workers = 1
+        self.variant_shredding = Dict[String, VariantShredding]()
 
     @staticmethod
     def from_properties(properties: Dict[String, String]) raises -> Self:
@@ -172,6 +188,22 @@ struct WriteOptions(Copyable, Defaultable, Movable):
             o.compression_level = Int(properties[PROP_COMPRESSION_LEVEL])
         if PROP_DICT_SIZE in properties:
             o.use_dictionary = Int(properties[PROP_DICT_SIZE]) != 0
+        for entry in properties.items():
+            if entry.key.startswith(PROP_VARIANT_SHREDDING_PREFIX):
+                var column = String(
+                    entry.key.removeprefix(PROP_VARIANT_SHREDDING_PREFIX)
+                )
+                try:
+                    o.variant_shredding[column] = parse_variant_shredding(
+                        entry.value
+                    )
+                except e:
+                    raise Error(
+                        "iceberg: table property '"
+                        + entry.key
+                        + "': "
+                        + String(e)
+                    )
         return o^
 
 
@@ -651,7 +683,80 @@ def write_parquet_to[
 ) raises -> WrittenFile:
     """`encode_parquet`, handing each row group to `sink` as soon as it is
     encoded, and returning the footer the writer wrote — which is what the
-    `data_file` is built from."""
+    `data_file` is built from.
+
+    A top-level variant column named in `options.variant_shredding` is
+    written shredded: the columns are then copied into an arena of their own
+    with that one shredded, as the writer takes one arena."""
+    var shapes = List[String]()
+    var any_shredded = False
+    for k in range(len(roots)):
+        shapes.append(_shredding_for(arena, roots[k], schema, options))
+        any_shredded = any_shredded or shapes[k].byte_length() > 0
+    if not any_shredded:
+        return _write_parquet_to(arena, roots, schema, options, sink)
+    var own = ArrayArena()
+    var own_roots = List[Int]()
+    for k in range(len(roots)):
+        var copied = subtree_copy(arena, roots[k], own)
+        if shapes[k].byte_length() > 0:
+            copied = shred_variant(
+                own, copied, options.variant_shredding[shapes[k]]
+            )
+        own_roots.append(copied)
+    return _write_parquet_to(own, own_roots, schema, options, sink)
+
+
+def _shredding_for(
+    arena: ArrayArena, root: Int, schema: Schema, options: WriteOptions
+) raises -> String:
+    """The key of `options.variant_shredding` that applies to the column at
+    `root`, or "" for none: the column has to be a top-level variant of
+    `schema`, found by its field id."""
+    if len(options.variant_shredding) == 0:
+        return String("")
+    var fid = Int(arena.nodes[root].field_id)
+    if fid < 0 or not schema.has_field(fid):
+        return String("")
+    var top = schema.columns()
+    for k in range(len(top)):
+        if top[k].id != fid:
+            continue
+        if not schema.store.is_variant(top[k].type):
+            return String("")
+        if top[k].name in options.variant_shredding:
+            return top[k].name.copy()
+    return String("")
+
+
+def check_variant_shredding(schema: Schema, options: WriteOptions) raises:
+    """Raise if a column `options.variant_shredding` names is in `schema` but
+    is not a top-level variant. A name that is not a column at all — one
+    since dropped, say — is ignored, so that it never stops a write."""
+    if len(options.variant_shredding) == 0:
+        return
+    var top = schema.columns()
+    for entry in options.variant_shredding.items():
+        for k in range(len(top)):
+            if top[k].name == entry.key and not schema.store.is_variant(
+                top[k].type
+            ):
+                raise Error(
+                    "iceberg: cannot shred '"
+                    + entry.key
+                    + "': only a top-level variant column can be shredded"
+                )
+
+
+def _write_parquet_to[
+    S: ByteSink
+](
+    arena: ArrayArena,
+    roots: List[Int],
+    schema: Schema,
+    options: WriteOptions,
+    mut sink: S,
+) raises -> WrittenFile:
     var opts = WriterOptions()
     opts.codec = codec_value(options.codec)
     opts.row_group_size = options.row_group_rows
@@ -919,6 +1024,7 @@ def write_data_files(
     options: WriteOptions,
 ) raises -> List[DataFile]:
     """Write every batch out, one Parquet file per partition per batch."""
+    check_variant_shredding(schema, options)
     var out = List[DataFile]()
     var cols = schema.columns()
     var counter = 0
