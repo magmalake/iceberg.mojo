@@ -29,12 +29,15 @@ from ..append import (
 )
 from ..delete import (
     deleted_row_count,
+    plan_delete,
+    plan_dynamic_partition_overwrite,
+    plan_overwrite,
     plan_row_deletes,
-    prepare_delete_from,
     prepare_dynamic_partition_overwrite,
     prepare_equality_delete,
     prepare_overwrite,
 )
+from ..isolation import PlannedChange, apply_planned
 from ..maintain import (
     ExpirePolicy,
     ExpireResult,
@@ -602,6 +605,7 @@ struct Table(Copyable, Movable):
         filter_dsl: String,
         mode: String = String(""),
         branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
     ) raises -> Int64:
         """`DELETE FROM t WHERE <filter>`. Returns the rows removed.
 
@@ -610,28 +614,27 @@ struct Table(Copyable, Movable):
         `merge-on-read` writes deletion vectors on v3 and position delete
         files on v2. With a `branch` the rows are found, and removed, on
         that branch's head.
+
+        Planned once, on this table's state of `branch`. If another writer
+        committed since, the commits in between are checked at the
+        isolation level (`isolation_level`, else `write.delete.isolation-level`,
+        else `serializable`; see `iceberg.isolation`), and the same files are
+        committed on the new head only if nothing conflicts. A conflict raises
+        a validation failure (`is_validation_failure`) and is not retried.
         """
-        var attempt = 0
-        while True:
-            var state = branch_state(self.metadata, branch)
-            var scan = TableScan(state.copy(), self.io.copy())
-            var plans = plan_row_deletes(scan, filter_dsl, ScanOptions())
-            var rows = deleted_row_count(plans)
-            if rows == 0:
-                return 0
-            var result = onto_branch(
-                prepare_delete_from(self.io, state, plans, mode),
-                self.metadata,
-                branch,
-            )
-            try:
-                self.commit(result)
-                return rows
-            except e:
-                attempt += 1
-                if attempt > 4:
-                    raise e
-                self.refresh()
+        var state = branch_state(self.metadata, branch)
+        var scan = TableScan(state.copy(), self.io.copy())
+        var plans = plan_row_deletes(scan, filter_dsl, ScanOptions())
+        var rows = deleted_row_count(plans)
+        if rows == 0:
+            return 0
+        self.commit_planned(
+            plan_delete(
+                self.io, state, plans, filter_dsl, mode, isolation_level
+            ),
+            branch,
+        )
+        return rows
 
     def delete_by_equality(
         mut self, rows: RecordBatch, equality_ids: List[Int]
@@ -661,13 +664,31 @@ struct Table(Copyable, Movable):
         batches: List[RecordBatch],
         filter_dsl: String = String('["true"]'),
         branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
     ) raises -> Int64:
         """Delete every row the filter matches and add `batches`, in one
         `overwrite` snapshot. With no filter this replaces the whole table
-        (or `branch`). Returns the rows added."""
+        (or `branch`). Returns the rows added.
+
+        Without an `isolation_level` a lost race re-plans the overwrite on
+        the new head, as before. With one (`serializable` or `snapshot`, as
+        Spark's `isolation-level` write option) it is planned once and the
+        commits in between are checked first; see `iceberg.isolation`."""
         var rows: Int64 = 0
         for k in range(len(batches)):
             rows += Int64(batches[k].num_rows)
+        if isolation_level != "":
+            self.commit_planned(
+                plan_overwrite(
+                    self.io,
+                    branch_state(self.metadata, branch),
+                    batches,
+                    filter_dsl,
+                    isolation_level,
+                ),
+                branch,
+            )
+            return rows
         var attempt = 0
         while True:
             var result = onto_branch(
@@ -693,12 +714,25 @@ struct Table(Copyable, Movable):
         mut self,
         batches: List[RecordBatch],
         branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
     ) raises -> Int64:
         """Replace exactly the partitions the new rows land in (on `branch`
-        when it is not `main`). Rows added."""
+        when it is not `main`). Rows added. `isolation_level` as for
+        `overwrite`."""
         var rows: Int64 = 0
         for k in range(len(batches)):
             rows += Int64(batches[k].num_rows)
+        if isolation_level != "":
+            self.commit_planned(
+                plan_dynamic_partition_overwrite(
+                    self.io,
+                    branch_state(self.metadata, branch),
+                    batches,
+                    isolation_level,
+                ),
+                branch,
+            )
+            return rows
         var attempt = 0
         while True:
             var result = onto_branch(
@@ -711,6 +745,36 @@ struct Table(Copyable, Movable):
             try:
                 self.commit(result)
                 return rows
+            except e:
+                attempt += 1
+                if attempt > 4:
+                    raise e
+                self.refresh()
+
+    def commit_planned(
+        mut self, planned: PlannedChange, branch: String = MAIN_BRANCH
+    ) raises:
+        """Commit a change planned once (`plan_delete`, `plan_overwrite`,
+        `plan_dynamic_partition_overwrite`) on this table's state of
+        `branch` — or an older one.
+
+        Each attempt checks the commits since the change's starting snapshot
+        against the branch head (`isolation.apply_planned`) and then applies
+        the same files to it. A lost race reloads and tries again; a
+        validation failure raises at once.
+        """
+        var attempt = 0
+        while True:
+            var result = onto_branch(
+                apply_planned(
+                    self.io, branch_state(self.metadata, branch), planned
+                ),
+                self.metadata,
+                branch,
+            )
+            try:
+                self.commit(result)
+                return
             except e:
                 attempt += 1
                 if attempt > 4:

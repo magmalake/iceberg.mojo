@@ -46,10 +46,13 @@ from ..append import (
     prepare_append,
 )
 from ..delete import (
-    prepare_delete,
+    plan_delete_where,
+    plan_dynamic_partition_overwrite,
+    plan_overwrite,
     prepare_dynamic_partition_overwrite,
     prepare_overwrite,
 )
+from ..isolation import PlannedChange, apply_planned
 from ..io import FileIO, dirname, join_path
 from ..json import Json, json_quote, parse_json, substr
 from ..manifest import DataFile
@@ -1129,19 +1132,39 @@ struct GlueCatalog(Movable):
         batches: List[RecordBatch],
         mode: String,
         retries: Int = 4,
+        isolation_level: String = String(""),
     ) raises -> Table:
-        """A delete or an overwrite, re-planned from scratch after a conflict.
+        """A delete or an overwrite. An overwrite without an
+        `isolation_level` is re-planned from scratch after a conflict; a
+        delete, and an overwrite with one, are planned once and committed by
+        `commit_planned`'s rules.
         """
+        if kind == COMMIT_DELETE or isolation_level != "":
+            var start = self.load_table(namespace, name)
+            var planned: PlannedChange
+            if kind == COMMIT_DELETE:
+                planned = plan_delete_where(
+                    start.io, start.metadata, filter_dsl, mode, isolation_level
+                )
+            elif kind == COMMIT_OVERWRITE:
+                planned = plan_overwrite(
+                    start.io,
+                    start.metadata,
+                    batches,
+                    filter_dsl,
+                    isolation_level,
+                )
+            else:
+                planned = plan_dynamic_partition_overwrite(
+                    start.io, start.metadata, batches, isolation_level
+                )
+            return self.commit_planned(namespace, name, planned, retries)
         var attempt = 0
         while True:
             var glue = self.get_glue_table(namespace, name)
             var loaded = self._table_of(glue, namespace, name)
             var result: AppendResult
-            if kind == COMMIT_DELETE:
-                result = prepare_delete(
-                    loaded.io, loaded.metadata, filter_dsl, mode
-                )
-            elif kind == COMMIT_OVERWRITE:
+            if kind == COMMIT_OVERWRITE:
                 result = prepare_overwrite(
                     loaded.io, loaded.metadata, batches, filter_dsl
                 )
@@ -1149,6 +1172,37 @@ struct GlueCatalog(Movable):
                 result = prepare_dynamic_partition_overwrite(
                     loaded.io, loaded.metadata, batches
                 )
+            var done = self._commit(
+                namespace, name, glue, loaded, result.metadata.copy()
+            )
+            if done:
+                return done.take()
+            attempt += 1
+            if attempt > retries:
+                raise self._conflict_error(namespace, name, attempt)
+
+    def commit_planned(
+        mut self,
+        namespace: String,
+        name: String,
+        planned: PlannedChange,
+        retries: Int = 4,
+    ) raises -> Table:
+        """Commit a change planned once (`plan_delete`, `plan_overwrite`,
+        `plan_dynamic_partition_overwrite`) on a state of the table that may
+        be older than the catalog's.
+
+        Each attempt loads the table, checks the commits since the change's
+        starting snapshot against its current snapshot
+        (`isolation.apply_planned`) and commits the same files on top of it.
+        A `ConcurrentModificationException` tries again; a validation failure
+        raises at once, before anything is written.
+        """
+        var attempt = 0
+        while True:
+            var glue = self.get_glue_table(namespace, name)
+            var loaded = self._table_of(glue, namespace, name)
+            var result = apply_planned(loaded.io, loaded.metadata, planned)
             var done = self._commit(
                 namespace, name, glue, loaded, result.metadata.copy()
             )
@@ -1213,6 +1267,7 @@ struct GlueCatalog(Movable):
         filter_dsl: String,
         mode: String = String(""),
         retries: Int = 4,
+        isolation_level: String = String(""),
     ) raises -> Table:
         """`DELETE FROM t WHERE <filter>`, committed through the catalog."""
         return self.commit_change(
@@ -1223,6 +1278,7 @@ struct GlueCatalog(Movable):
             List[RecordBatch](),
             mode,
             retries,
+            isolation_level,
         )
 
     def overwrite(
@@ -1232,6 +1288,7 @@ struct GlueCatalog(Movable):
         batches: List[RecordBatch],
         filter_dsl: String = String('["true"]'),
         retries: Int = 4,
+        isolation_level: String = String(""),
     ) raises -> Table:
         """Delete what the filter matches and add `batches`, in one snapshot."""
         return self.commit_change(
@@ -1242,6 +1299,7 @@ struct GlueCatalog(Movable):
             batches,
             String(""),
             retries,
+            isolation_level,
         )
 
     def dynamic_partition_overwrite(
@@ -1250,6 +1308,7 @@ struct GlueCatalog(Movable):
         name: String,
         batches: List[RecordBatch],
         retries: Int = 4,
+        isolation_level: String = String(""),
     ) raises -> Table:
         """Replace exactly the partitions the new rows land in."""
         return self.commit_change(
@@ -1260,4 +1319,5 @@ struct GlueCatalog(Movable):
             batches,
             String(""),
             retries,
+            isolation_level,
         )

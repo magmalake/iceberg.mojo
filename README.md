@@ -431,8 +431,48 @@ Java's "missing required files to delete" check demands. If another writer
 removed or replaced some of them since they were read, `prepare_commit` raises
 an error starting with `STALE_REMOVAL` and commits nothing; `is_stale_removal(e)`
 recognises it. Don't retry the same `FileChanges` on it: plan the change again
-against the current snapshot (the catalogs' `delete_where`, `overwrite` and
-`dynamic_partition_overwrite` already re-plan on every try).
+against the current snapshot.
+
+**Isolation levels.** A delete is planned once, on the snapshot the table (or
+branch) was at, and committed on whatever the head is when the commit lands.
+When another writer committed in between, the commits between the two are
+checked first, with Java's rules (`MergingSnapshotProducer`, as Spark's
+`SparkWrite` and `SparkPositionDeltaWrite` turn them on for each level), and
+the same planned files are applied to the new head only if nothing conflicts:
+
+| A concurrent commit that… | `serializable` (default) | `snapshot` |
+|---|---|---|
+| added a data file that can hold rows matching the delete's filter (partition values and column bounds decide; one that can't be ruled out conflicts) | refused | allowed |
+| removed a data file the delete rewrites or removes (either mode), or one a merge-on-read delete writes deletes against, by an `overwrite` or `replace` | refused | refused |
+| added a delete file or deletion vector that applies to a file a copy-on-write delete rewrites or removes | refused | refused |
+| added a deletion vector for a file a v3 merge-on-read delete writes one for | refused | refused |
+
+An append is never checked and never refused. A merge-on-read delete is not
+refused when the file it writes deletes against was removed whole by a
+`delete` snapshot, nor (v2) when that file got another position delete file:
+Java skips both for a DELETE, as either way both deletes apply. The level is `write.delete.isolation-level` (`serializable` or
+`snapshot`; `write.update.isolation-level` and `write.merge.isolation-level`
+are parsed for operations that don't exist yet), overridden per call by
+`isolation_level=`. `overwrite` and `dynamic_partition_overwrite` are checked
+only when they are given an `isolation_level`, as Spark's `isolation-level`
+write option: then `serializable` refuses a data file added in between that
+matches the overwrite's filter (or lands in a replaced partition), and both
+levels refuse a matching data file removed or a matching delete file added.
+Without one they re-plan on the new head after a lost race, as before.
+
+Only the head's ancestors back to the starting snapshot are read, and of each
+only the manifests it wrote. A start that is no longer an ancestor of the head
+(a rollback, say) is refused, as is a history that expired in between. A
+refusal raises an error starting with `VALIDATION_FAILED` that names the
+conflicting snapshot and file; `is_validation_failure(e)` recognises it (and
+`STALE_REMOVAL`). It is never retried: plan the change again. A plain lost
+race is still reloaded and retried, the same planned files re-applied. To plan
+on one state and commit later, use `plan_delete` / `plan_overwrite` /
+`plan_dynamic_partition_overwrite` and `commit_planned` (on a filesystem
+table, `RestCatalog`, `SqlCatalog` and `GlueCatalog`). The rules were checked
+by reading the Java sources, not by running Java against these tables:
+the two-writer tests in `tests/iceberg_test.mojo` cite the method behind
+every expected outcome.
 
 `write.delete.mode` picks the strategy, and the default is **copy-on-write**,
 as in Java (PyIceberg has nothing else):
@@ -447,7 +487,8 @@ as in Java (PyIceberg has nothing else):
   `content_offset` / `content_size_in_bytes` the footer must match exactly. On
   **v2** it is a position delete file per partition: Parquet `(file_path,
   pos)` under the reserved ids 2147483546 and 2147483545, sorted by path then
-  position.
+  position, with the `file_path` bounds kept in full (not truncated), as
+  Java keeps them, so they say which data files the file can apply to.
 
 A **second** merge-on-read delete against a file that already has a vector
 reads the old one, unions the new positions in, and marks the old entry

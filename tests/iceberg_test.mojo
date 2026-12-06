@@ -13441,6 +13441,964 @@ def test_rest_refs() raises:
         _ = catalog.manage_snapshots(String("wr"), String("refs_a"), u)
 
 
+# ── isolation levels: two writers (`iceberg.isolation`, #119) ──────────────
+#
+# Every case has the same shape. Writer A loads the table and plans a change on
+# it (a delete, an overwrite or a dynamic partition overwrite), writing its
+# files. Writer B then commits something. A commits last, through the catalog's
+# own retry loop: its first attempt loses the race (or, through a catalog that
+# loads fresh, sees the new head at once), the commits in between are checked,
+# and A either lands on B's head with the files it planned or is refused with a
+# validation failure that names B's snapshot.
+#
+# There is no Java here to run the same two writers against, so each expected
+# outcome is derived from the Java rules by reading them, and every test says
+# which method it follows: `MergingSnapshotProducer.validateAddedDataFiles`,
+# `validateDataFilesExist`, `validateNoNewDeletesForDataFiles`,
+# `validateDeletedDataFiles`, `validateNoNewDeleteFiles`, `validateAddedDVs`
+# and `failMissingDeletePaths`, as `BaseOverwriteFiles`, `BaseRowDelta` and
+# `BaseReplacePartitions` call them, with the validations Spark's `SparkWrite`
+# (`CopyOnWriteOperation`, `OverwriteByFilter`, `DynamicOverwrite`) and
+# `SparkPositionDeltaWrite` turn on for each isolation level. PyIceberg 0.11.1
+# has counterparts of `validateAddedDataFiles` and `validateDeletedDataFiles`
+# (`pyiceberg.table.update.validate`), but no operation calls them, so there is no cross-engine check to run either.
+#
+# The table: `id`, `region`, two appends of ids 0..9 and 10..19 with regions
+# cycling eu, us, apac, latam, emea; partitioned by `identity(region)` or not.
+# A's delete filter is `region = 'eu' and id < 3`, which matches row 0 only, in
+# the first append's eu file (partitioned) or the first append's file
+# (unpartitioned): a partial delete of one data file, whichever the layout.
+#
+# Catalogs: the filesystem one always, the REST and Glue mocks when
+# `tests/run_tests.sh` started them, and sqlite-backed SQL.
+
+from iceberg.catalog.glue import GlueCatalog
+from iceberg.delete import (
+    plan_delete_where,
+    plan_dynamic_partition_overwrite,
+    plan_overwrite,
+)
+from iceberg.isolation import (
+    ISOLATION_SERIALIZABLE,
+    ISOLATION_SNAPSHOT,
+    PROP_DELETE_ISOLATION,
+    PROP_MERGE_ISOLATION,
+    PROP_UPDATE_ISOLATION,
+    PlannedChange,
+    delete_isolation_level,
+    is_validation_failure,
+    merge_isolation_level,
+    parse_isolation_level,
+    update_isolation_level,
+)
+
+
+comptime ISO_ROOT = String("build/isolation-tests")
+
+comptime ISO_SCHEMA = String(
+    '{"schema-id":0,"type":"struct","fields":['
+    '{"id":1,"name":"id","required":true,"type":"long"},'
+    '{"id":2,"name":"region","required":true,"type":"string"}]}'
+)
+
+comptime ISO_A_DELETE = String('["and",["=","region","eu"],["<","id",3]]')
+"""Writer A's delete: row 0 only."""
+comptime ISO_A_OVERWRITE = String('["=","region","eu"]')
+"""Writer A's overwrite filter: every eu row."""
+
+comptime ISO_FS = String("fs")
+comptime ISO_REST = String("rest")
+comptime ISO_SQL = String("sql")
+comptime ISO_GLUE = String("glue")
+
+# What writer B does in between.
+comptime ISO_B_APPEND_MATCH = String("append eu rows 1,2")
+"""Rows A's filter can match: same partition, bounds inside the filter."""
+comptime ISO_B_APPEND_OTHER = String("append us rows 1,2")
+"""Another partition; unpartitioned, a file whose `region` bounds are us."""
+comptime ISO_B_APPEND_OUT_OF_BOUNDS = String("append eu rows 100,101")
+"""Same partition, but `id` bounds the filter rules out."""
+comptime ISO_B_MOR_SAME_FILE = String("merge-on-read delete of row 5")
+"""A delete file (v2) or deletion vector (v3) for A's target file."""
+comptime ISO_B_COW_SAME_FILE = String("copy-on-write delete of row 5")
+"""A rewrite of A's target file: an `overwrite` snapshot that removes it."""
+comptime ISO_B_DROP_FILE = String("delete of A's whole target file")
+"""A `delete` snapshot that removes A's target file whole."""
+comptime ISO_B_MOR_ELSEWHERE = String("merge-on-read delete of row 11")
+"""A delete for a file of the second append, in region us."""
+comptime ISO_B_APPEND_ANY = String("append rows 300,301")
+"""Plain rows for the append-only case."""
+
+comptime ISO_FAIL = True
+comptime ISO_PASS = False
+
+
+# ── rows ────────────────────────────────────────────────────────────────────
+def iso_region_of(i: Int) raises -> String:
+    var names = String("eu,us,apac,latam,emea").split(",")
+    return String(names[i % 5])
+
+
+def iso_seed_rows(start: Int, n: Int) raises -> RecordBatch:
+    var schema = Schema.parse(ISO_SCHEMA)
+    var ids = ColumnBuilder.of(schema, 1)
+    var region = ColumnBuilder.of(schema, 2)
+    for k in range(n):
+        ids.add(Datum.long_(Int64(start + k)))
+        region.add(Datum.string_(iso_region_of(start + k)))
+    return batch_of([ids^, region^])
+
+
+def iso_region_rows(region: String, ids: List[Int]) raises -> RecordBatch:
+    var schema = Schema.parse(ISO_SCHEMA)
+    var id_col = ColumnBuilder.of(schema, 1)
+    var region_col = ColumnBuilder.of(schema, 2)
+    for k in range(len(ids)):
+        id_col.add(Datum.long_(Int64(ids[k])))
+        region_col.add(Datum.string_(region))
+    return batch_of([id_col^, region_col^])
+
+
+def iso_one(var batch: RecordBatch) -> List[RecordBatch]:
+    var out = List[RecordBatch]()
+    out.append(batch^)
+    return out^
+
+
+def iso_ids_of(table: Table) raises -> List[Int]:
+    """The table's ids."""
+    var rows = table.scan().select([String("id")]).to_table()
+    var out = List[Int]()
+    for r in range(rows.num_rows()):
+        out.append(Int(rows.value(r, 0).i))
+    return out^
+
+
+def iso_eu_ids(table: Table) raises -> List[Int]:
+    """The ids of the table's eu rows."""
+    var rows = (
+        table.scan().filter(ISO_A_OVERWRITE).select([String("id")]).to_table()
+    )
+    var out = List[Int]()
+    for r in range(rows.num_rows()):
+        out.append(Int(rows.value(r, 0).i))
+    return out^
+
+
+def iso_has_id(ids: List[Int], id: Int) -> Bool:
+    for k in range(len(ids)):
+        if ids[k] == id:
+            return True
+    return False
+
+
+# ── the catalogs ────────────────────────────────────────────────────────────
+def iso_unique(prefix: String) -> String:
+    """A fresh lower-case name: the REST and Glue mocks keep their tables for
+    the whole run."""
+    var u = uuid4()
+    var out = prefix
+    var b = u.as_bytes()
+    for k in range(8):
+        out += chr(Int(b[k]))
+    return out^
+
+
+def iso_catalogs() -> List[String]:
+    """The catalogs to run a case through this time."""
+    var out: List[String] = [ISO_FS, ISO_SQL]
+    if getenv("ICEBERG_TEST_REST", "") != "":
+        out.append(ISO_REST)
+    if getenv("ICEBERG_TEST_GLUE", "") != "":
+        out.append(ISO_GLUE)
+    return out^
+
+
+def iso_rest_catalog() raises -> RestCatalog:
+    var config = RestCatalogConfig(getenv("ICEBERG_TEST_REST", ""))
+    config.with_token(getenv("ICEBERG_TEST_REST_TOKEN", "test-token"))
+    var catalog = RestCatalog(config^, FileIO.local())
+    catalog.connect()
+    return catalog^
+
+
+def iso_glue_catalog() raises -> GlueCatalog:
+    var warehouse = getenv("ICEBERG_TEST_GLUE_WAREHOUSE", "")
+    if warehouse == "":
+        warehouse = "build/glue-warehouse"
+    makedirs(warehouse, exist_ok=True)
+    var props = Dict[String, String]()
+    props["glue.endpoint"] = getenv("ICEBERG_TEST_GLUE", "")
+    props["glue.region"] = "us-east-1"
+    props["glue.access-key-id"] = "AKIDICEBERGTEST"
+    props["glue.secret-access-key"] = "iceberg-test-secret"
+    props["warehouse"] = warehouse
+    return GlueCatalog.from_properties("glue", props)
+
+
+def iso_clean(root: String) raises:
+    var io = FileIO.local()
+    try:
+        var existing = io.list(root)
+        for k in range(len(existing)):
+            io.delete(existing[k])
+    except:
+        pass
+    makedirs(root, exist_ok=True)
+
+
+struct IsoWriters(Movable):
+    """One table in one catalog, and the operations both writers use."""
+
+    var kind: String
+    var name: String
+    var ns: String
+    var root: String
+
+    def __init__(out self, kind: String, name: String):
+        self.kind = kind
+        self.name = iso_unique(name + "_") if kind == ISO_REST else String(name)
+        self.ns = String("db")
+        if kind == ISO_REST:
+            self.ns = String("wr")
+        elif kind == ISO_GLUE:
+            self.ns = iso_unique("iso_")
+        self.root = ISO_ROOT + "/" + kind + "-" + name
+
+    def _sql(self) raises -> SqlCatalog:
+        return SqlCatalog.local(
+            "default",
+            "sqlite:///" + self.root + "/catalog.db",
+            self.root + "/warehouse",
+        )
+
+    def create(
+        self,
+        partitioned: Bool,
+        format_version: Int,
+        var props: Dict[String, String],
+    ) raises:
+        var schema = Schema.parse(ISO_SCHEMA)
+        var spec = PartitionSpec.unpartitioned()
+        if partitioned:
+            spec = PartitionSpec(
+                0,
+                [
+                    PartitionField.single(
+                        2, 1000, String("region"), parse_transform("identity")
+                    )
+                ],
+            )
+        if self.kind == ISO_FS:
+            iso_clean(self.root)
+            _ = FilesystemCatalog.local(self.root).create_table(
+                self.ns, self.name, schema, spec, props^, format_version
+            )
+        elif self.kind == ISO_REST:
+            var r = iso_rest_catalog()
+            _ = r.create_table(
+                self.ns, self.name, schema, spec, props^, format_version
+            )
+        elif self.kind == ISO_SQL:
+            iso_clean(self.root)
+            var c = self._sql()
+            c.create_namespace(self.ns)
+            _ = c.create_table(
+                self.ns, self.name, schema, spec, props^, format_version
+            )
+        else:
+            var g = iso_glue_catalog()
+            g.create_namespace(self.ns)
+            _ = g.create_table(
+                self.ns, self.name, schema, spec, props^, format_version
+            )
+
+    def load(self) raises -> Table:
+        if self.kind == ISO_FS:
+            return FilesystemCatalog.local(self.root).load_table(
+                self.ns, self.name
+            )
+        if self.kind == ISO_REST:
+            return iso_rest_catalog().load_table(self.ns, self.name)
+        if self.kind == ISO_SQL:
+            return self._sql().load_table(self.ns, self.name)
+        return iso_glue_catalog().load_table(self.ns, self.name)
+
+    def append(self, var batch: RecordBatch) raises:
+        var batches = iso_one(batch^)
+        if self.kind == ISO_FS:
+            var t = self.load()
+            _ = t.append(batches)
+        elif self.kind == ISO_REST:
+            _ = iso_rest_catalog().append(self.ns, self.name, batches)
+        elif self.kind == ISO_SQL:
+            var c = self._sql()
+            _ = c.append(self.ns, self.name, batches)
+        else:
+            var g = iso_glue_catalog()
+            _ = g.append(self.ns, self.name, batches)
+
+    def delete(self, filter_dsl: String, mode: String) raises:
+        if self.kind == ISO_FS:
+            var t = self.load()
+            _ = t.delete_where(filter_dsl, mode)
+        elif self.kind == ISO_REST:
+            _ = iso_rest_catalog().delete_where(
+                self.ns, self.name, filter_dsl, mode
+            )
+        elif self.kind == ISO_SQL:
+            var c = self._sql()
+            _ = c.delete_where(self.ns, self.name, filter_dsl, mode)
+        else:
+            var g = iso_glue_catalog()
+            _ = g.delete_where(self.ns, self.name, filter_dsl, mode)
+
+    def commit(self, mut stale: Table, planned: PlannedChange) raises:
+        """Writer A's commit, through the catalog's own retry loop. A
+        filesystem table commits from its stale state and loses the race
+        first; the others load the head themselves."""
+        if self.kind == ISO_FS:
+            stale.commit_planned(planned)
+        elif self.kind == ISO_REST:
+            _ = iso_rest_catalog().commit_planned(self.ns, self.name, planned)
+        elif self.kind == ISO_SQL:
+            var c = self._sql()
+            _ = c.commit_planned(self.ns, self.name, planned)
+        else:
+            var g = iso_glue_catalog()
+            _ = g.commit_planned(self.ns, self.name, planned)
+
+
+# ── one case ────────────────────────────────────────────────────────────────
+def iso_setup(
+    kind: String,
+    name: String,
+    format_version: Int,
+    partitioned: Bool,
+    var props: Dict[String, String] = Dict[String, String](),
+) raises -> IsoWriters:
+    var w = IsoWriters(kind, name)
+    w.create(partitioned, format_version, props^)
+    w.append(iso_seed_rows(0, 10))
+    w.append(iso_seed_rows(10, 10))
+    return w^
+
+
+def iso_act(w: IsoWriters, action: String, partitioned: Bool) raises:
+    """Writer B."""
+    if action == ISO_B_APPEND_MATCH:
+        w.append(iso_region_rows("eu", [1, 2]))
+    elif action == ISO_B_APPEND_OTHER:
+        w.append(iso_region_rows("us", [1, 2]))
+    elif action == ISO_B_APPEND_OUT_OF_BOUNDS:
+        w.append(iso_region_rows("eu", [100, 101]))
+    elif action == ISO_B_APPEND_ANY:
+        w.append(iso_region_rows("emea", [300, 301]))
+    elif action == ISO_B_MOR_SAME_FILE:
+        w.delete('["=","id",5]', MODE_MERGE_ON_READ)
+    elif action == ISO_B_COW_SAME_FILE:
+        w.delete('["=","id",5]', MODE_COPY_ON_WRITE)
+    elif action == ISO_B_DROP_FILE:
+        if partitioned:
+            w.delete(
+                '["and",["=","region","eu"],["<","id",9]]', MODE_COPY_ON_WRITE
+            )
+        else:
+            w.delete('["<","id",10]', MODE_COPY_ON_WRITE)
+    elif action == ISO_B_MOR_ELSEWHERE:
+        w.delete('["=","id",11]', MODE_MERGE_ON_READ)
+    else:
+        raise Error("unknown action " + action)
+
+
+def iso_action_code(action: String) -> String:
+    """A short, file-name-safe tag for B's action."""
+    var all: List[String] = [
+        ISO_B_APPEND_MATCH,
+        ISO_B_APPEND_OTHER,
+        ISO_B_APPEND_OUT_OF_BOUNDS,
+        ISO_B_MOR_SAME_FILE,
+        ISO_B_COW_SAME_FILE,
+        ISO_B_DROP_FILE,
+        ISO_B_MOR_ELSEWHERE,
+        ISO_B_APPEND_ANY,
+    ]
+    for k in range(len(all)):
+        if all[k] == action:
+            return "b" + String(k)
+    return String("bx")
+
+
+def iso_describe(
+    kind: String,
+    format_version: Int,
+    partitioned: Bool,
+    what: String,
+    level: String,
+    action: String,
+) -> String:
+    return (
+        kind
+        + " v"
+        + String(format_version)
+        + (" partitioned " if partitioned else " unpartitioned ")
+        + what
+        + " at '"
+        + level
+        + "' after B's "
+        + action
+    )
+
+
+def iso_expect(
+    w: IsoWriters,
+    mut a: Table,
+    planned: PlannedChange,
+    b_head: Int64,
+    should_fail: Bool,
+    label: String,
+) raises -> Table:
+    """Commit A and check it was refused, or landed on B's head."""
+    var failed = False
+    var msg = String("")
+    try:
+        w.commit(a, planned)
+    except e:
+        if not is_validation_failure(e):
+            raise Error(label + ": not a validation failure: " + String(e))
+        failed = True
+        msg = String(e)
+    assert_equal(failed, should_fail, label + " " + msg)
+    var after = w.load()
+    if failed:
+        # Named: B's snapshot, and a file.
+        assert_true(String(b_head) in msg, label + ": " + msg)
+        assert_true(".parquet" in msg or ".puffin" in msg, label + ": " + msg)
+        assert_equal(
+            after.metadata.current_snapshot_id, b_head, label + ": unchanged"
+        )
+    else:
+        # The same planned files, re-applied on top of B.
+        var head = after.metadata.current_snapshot()
+        assert_true(head.has_parent, label)
+        assert_equal(head.parent_snapshot_id, b_head, label + ": on B's head")
+    return after^
+
+
+def iso_delete_case(
+    kind: String,
+    format_version: Int,
+    partitioned: Bool,
+    mode: String,
+    level: String,
+    action: String,
+    should_fail: Bool,
+) raises:
+    """A plans `DELETE WHERE region = 'eu' and id < 3`, B does `action`."""
+    var name = (
+        "d"
+        + String(format_version)
+        + ("p" if partitioned else "u")
+        + ("m" if mode == MODE_MERGE_ON_READ else "c")
+        + String(level[byte=0])
+        + "_"
+        + iso_action_code(action)
+    )
+    var w = iso_setup(kind, name, format_version, partitioned)
+    var a = w.load()
+    var planned = plan_delete_where(a.io, a.metadata, ISO_A_DELETE, mode, level)
+    iso_act(w, action, partitioned)
+    var b_head = w.load().metadata.current_snapshot_id
+    var label = iso_describe(
+        kind, format_version, partitioned, "delete " + mode, level, action
+    )
+    var after = iso_expect(w, a, planned, b_head, should_fail, label)
+    if not should_fail:
+        var ids = iso_ids_of(after)
+        assert_false(iso_has_id(ids, 0), label + ": row 0 deleted")
+        if action == ISO_B_APPEND_MATCH:
+            # Planned before B's rows were there, so they are kept.
+            var eu = iso_eu_ids(after)
+            assert_true(
+                iso_has_id(eu, 1) and iso_has_id(eu, 2), label + ": B's rows"
+            )
+
+
+def iso_every_delete(
+    level: String, action: String, cow: Bool, mor_v2: Bool, mor_v3: Bool
+) raises:
+    """`delete_case` on every catalog, v2 and v3, both layouts, both modes,
+    with the outcome for each mode and version."""
+    for kind in iso_catalogs():
+        for v in [2, 3]:
+            for part in [True, False]:
+                iso_delete_case(
+                    kind, v, part, MODE_COPY_ON_WRITE, level, action, cow
+                )
+                iso_delete_case(
+                    kind,
+                    v,
+                    part,
+                    MODE_MERGE_ON_READ,
+                    level,
+                    action,
+                    mor_v2 if v == 2 else mor_v3,
+                )
+
+
+# ── delete: serializable ────────────────────────────────────────────────────
+def test_serializable_delete_refuses_an_append_that_can_match() raises:
+    """Spark's `CopyOnWriteOperation.commitWithSerializableIsolation` calls
+    `validateNoConflictingData` and `SparkPositionDeltaWrite` (at
+    SERIALIZABLE) `validateNoConflictingDataFiles`; both run
+    `MergingSnapshotProducer.validateAddedDataFiles` with the scan's filter.
+    An `append` adding eu rows with ids 1 and 2 can match `region = 'eu' and
+    id < 3`, so the delete is refused, in every mode, version and layout."""
+    iso_every_delete(
+        ISOLATION_SERIALIZABLE, ISO_B_APPEND_MATCH, ISO_FAIL, ISO_FAIL, ISO_FAIL
+    )
+
+
+def test_serializable_delete_passes_an_append_elsewhere() raises:
+    """`validateAddedDataFiles` filters the added files with the conflict
+    filter (`ManifestGroup.filterData`: partition projection, then column
+    bounds). An append to region us is ruled out by its partition, or, with
+    no partitions, by its `region` bounds; the delete lands on top of it."""
+    iso_every_delete(
+        ISOLATION_SERIALIZABLE, ISO_B_APPEND_OTHER, ISO_PASS, ISO_PASS, ISO_PASS
+    )
+
+
+def test_serializable_delete_passes_an_append_out_of_bounds() raises:
+    """The same filter, ruling out an eu file by its `id` bounds (100..101
+    against `id < 3`): the inclusive metrics evaluator decides, as in
+    `ManifestGroup.filterData`."""
+    iso_every_delete(
+        ISOLATION_SERIALIZABLE,
+        ISO_B_APPEND_OUT_OF_BOUNDS,
+        ISO_PASS,
+        ISO_PASS,
+        ISO_PASS,
+    )
+
+
+# ── delete: snapshot ────────────────────────────────────────────────────────
+def test_snapshot_delete_passes_an_append_that_can_match() raises:
+    """At SNAPSHOT neither Spark write turns on `validateNoConflictingData`,
+    so the matching append of the serializable case is not a conflict."""
+    iso_every_delete(
+        ISOLATION_SNAPSHOT, ISO_B_APPEND_MATCH, ISO_PASS, ISO_PASS, ISO_PASS
+    )
+
+
+# ── delete: either level, the files the delete touches ──────────────────────
+def test_delete_refuses_new_deletes_on_its_target_file() raises:
+    """B writes a delete for row 5 of A's target file.
+
+    Copy-on-write: `BaseOverwriteFiles.validate` with
+    `validateNoConflictingDeletes` set calls `validateNoNewDeletesForDataFiles`
+    for the files it deletes — refused at both levels, v2 and v3.
+
+    Merge-on-read v3: `BaseRowDelta.validate` always calls `validateAddedDVs`,
+    and B added a deletion vector for the data file A writes one for —
+    refused. Merge-on-read v2: a DELETE does not set
+    `validateNoConflictingDeleteFiles` (Spark does for UPDATE and MERGE only),
+    so two position delete files for one data file are not a conflict: both
+    apply, and the delete lands."""
+    for level in [ISOLATION_SERIALIZABLE, ISOLATION_SNAPSHOT]:
+        iso_every_delete(
+            level, ISO_B_MOR_SAME_FILE, ISO_FAIL, ISO_PASS, ISO_FAIL
+        )
+
+
+def test_delete_refuses_a_rewrite_of_its_target_file() raises:
+    """B's copy-on-write delete rewrites A's target file: an `overwrite`
+    snapshot that removes it.
+
+    Copy-on-write: A removes the same file, which is no longer there —
+    `failMissingDeletePaths` (here found while walking the snapshots, so the
+    error names B's). Merge-on-read: `validateDataFilesExist` with
+    `skipDeletes` (a DELETE does not `validateDeletedFiles`) still matches
+    `overwrite` snapshots, and the file A writes deletes against is gone —
+    refused at both levels."""
+    for level in [ISOLATION_SERIALIZABLE, ISOLATION_SNAPSHOT]:
+        iso_every_delete(
+            level, ISO_B_COW_SAME_FILE, ISO_FAIL, ISO_FAIL, ISO_FAIL
+        )
+
+
+def test_delete_and_a_concurrent_whole_file_delete() raises:
+    """B removes A's target file whole, in a `delete` snapshot.
+
+    Copy-on-write: A removes it too, and it is gone — `failMissingDeletePaths`,
+    refused. Merge-on-read: `validateDataFilesExist` skips `delete` snapshots
+    for a DELETE (`VALIDATE_DATA_FILES_EXIST_SKIP_DELETE_OPERATIONS`): a
+    delete against a file that is gone deletes nothing, so it lands."""
+    for level in [ISOLATION_SERIALIZABLE, ISOLATION_SNAPSHOT]:
+        iso_every_delete(level, ISO_B_DROP_FILE, ISO_FAIL, ISO_PASS, ISO_PASS)
+
+
+def test_delete_passes_deletes_on_other_files() raises:
+    """B deletes row 11, in a file of the second append. None of A's
+    validations covers it: `validateNoNewDeletesForDataFiles` asks only
+    whether a new delete applies to a file A removes (a position delete file
+    whose `file_path` bounds exclude it does not), and `validateAddedDVs`
+    only about A's own data files."""
+    for level in [ISOLATION_SERIALIZABLE, ISOLATION_SNAPSHOT]:
+        iso_every_delete(
+            level, ISO_B_MOR_ELSEWHERE, ISO_PASS, ISO_PASS, ISO_PASS
+        )
+
+
+# ── overwrite ───────────────────────────────────────────────────────────────
+def iso_overwrite_case(
+    kind: String,
+    format_version: Int,
+    partitioned: Bool,
+    level: String,
+    action: String,
+    should_fail: Bool,
+    dynamic: Bool = False,
+) raises:
+    var name = (
+        ("y" if dynamic else "o")
+        + String(format_version)
+        + ("p" if partitioned else "u")
+        + (String(level[byte=0]) if level != "" else String("n"))
+        + "_"
+        + iso_action_code(action)
+    )
+    var w = iso_setup(kind, name, format_version, partitioned)
+    var a = w.load()
+    var fresh = iso_one(iso_region_rows("eu", [200, 201]))
+    var planned: PlannedChange
+    if dynamic:
+        planned = plan_dynamic_partition_overwrite(
+            a.io, a.metadata, fresh, level
+        )
+    else:
+        planned = plan_overwrite(
+            a.io, a.metadata, fresh, ISO_A_OVERWRITE, level
+        )
+    iso_act(w, action, partitioned)
+    var b_head = w.load().metadata.current_snapshot_id
+    var label = iso_describe(
+        kind,
+        format_version,
+        partitioned,
+        "dynamic overwrite" if dynamic else "overwrite",
+        level,
+        action,
+    )
+    var after = iso_expect(w, a, planned, b_head, should_fail, label)
+    if not should_fail:
+        var ids = iso_ids_of(after)
+        assert_true(iso_has_id(ids, 200) and iso_has_id(ids, 201), label)
+        assert_false(iso_has_id(ids, 0), label + ": the old eu rows are gone")
+
+
+def iso_every_overwrite(
+    level: String,
+    action: String,
+    partitioned_outcome: Bool,
+    unpartitioned_outcome: Bool,
+) raises:
+    for kind in iso_catalogs():
+        for v in [2, 3]:
+            iso_overwrite_case(
+                kind, v, True, level, action, partitioned_outcome
+            )
+            iso_overwrite_case(
+                kind, v, False, level, action, unpartitioned_outcome
+            )
+
+
+def iso_every_dynamic(level: String, action: String, outcome: Bool) raises:
+    """Partitioned only: a dynamic overwrite refuses an unpartitioned table."""
+    for kind in iso_catalogs():
+        for v in [2, 3]:
+            iso_overwrite_case(kind, v, True, level, action, outcome, True)
+
+
+def test_serializable_overwrite() raises:
+    """Spark's `OverwriteByFilter` at SERIALIZABLE: `validateNoConflictingData`
+    and `validateNoConflictingDeletes` on `BaseOverwriteFiles`, whose
+    `validate` runs `validateAddedDataFiles` with the row filter, and
+    `validateNoNewDeleteFiles` and `validateDeletedDataFiles` with it.
+
+    An eu append can match `region = 'eu'`: refused. A us append cannot:
+    lands. A delete file for row 5 (eu) is a new delete matching the filter:
+    refused. A delete file for row 11 (us) is ruled out by its partition, but
+    an unpartitioned delete file can apply to any row (its partition projects
+    the filter to true): refused there. The eu file B removes whole matches
+    the filter: refused."""
+    var s = ISOLATION_SERIALIZABLE
+    iso_every_overwrite(s, ISO_B_APPEND_MATCH, ISO_FAIL, ISO_FAIL)
+    iso_every_overwrite(s, ISO_B_APPEND_OTHER, ISO_PASS, ISO_PASS)
+    iso_every_overwrite(s, ISO_B_MOR_SAME_FILE, ISO_FAIL, ISO_FAIL)
+    iso_every_overwrite(s, ISO_B_MOR_ELSEWHERE, ISO_PASS, ISO_FAIL)
+    iso_every_overwrite(s, ISO_B_DROP_FILE, ISO_FAIL, ISO_FAIL)
+
+
+def test_snapshot_overwrite() raises:
+    """At SNAPSHOT, `OverwriteByFilter` sets only `validateNoConflictingDeletes`:
+    the eu append is no longer a conflict, the deletes still are."""
+    var s = ISOLATION_SNAPSHOT
+    iso_every_overwrite(s, ISO_B_APPEND_MATCH, ISO_PASS, ISO_PASS)
+    iso_every_overwrite(s, ISO_B_MOR_SAME_FILE, ISO_FAIL, ISO_FAIL)
+    iso_every_overwrite(s, ISO_B_DROP_FILE, ISO_FAIL, ISO_FAIL)
+
+
+def test_overwrite_without_a_level_replans() raises:
+    """No isolation level, as Spark's overwrite without its `isolation-level`
+    option: nothing is validated. The catalogs keep today's behaviour and
+    re-plan on the new head, so B's eu rows are overwritten too."""
+    for kind in iso_catalogs():
+        var w = iso_setup(kind, "o_none", 3, True)
+        var stale = w.load()
+        iso_act(w, ISO_B_APPEND_MATCH, True)
+        var fresh = iso_one(iso_region_rows("eu", [200, 201]))
+        if kind == ISO_FS:
+            _ = stale.overwrite(fresh, ISO_A_OVERWRITE)
+        elif kind == ISO_REST:
+            _ = iso_rest_catalog().overwrite(
+                w.ns, w.name, fresh, ISO_A_OVERWRITE
+            )
+        elif kind == ISO_SQL:
+            var c = w._sql()
+            _ = c.overwrite(w.ns, w.name, fresh, ISO_A_OVERWRITE)
+        else:
+            var g = iso_glue_catalog()
+            _ = g.overwrite(w.ns, w.name, fresh, ISO_A_OVERWRITE)
+        var eu = iso_eu_ids(w.load())
+        assert_equal(len(eu), 2, kind + ": B's eu rows overwritten too")
+        assert_true(iso_has_id(eu, 200) and iso_has_id(eu, 201), kind)
+
+
+def test_serializable_dynamic_partition_overwrite() raises:
+    """Spark's `DynamicOverwrite` at SERIALIZABLE: `validateNoConflictingData`
+    and `validateNoConflictingDeletes` on `BaseReplacePartitions`, whose
+    `validate` runs `validateAddedDataFiles`, `validateDeletedDataFiles` and
+    `validateNoNewDeleteFiles` with the replaced partitions. A's new rows are
+    all eu, so eu is the one partition replaced."""
+    var s = ISOLATION_SERIALIZABLE
+    iso_every_dynamic(s, ISO_B_APPEND_MATCH, ISO_FAIL)
+    iso_every_dynamic(s, ISO_B_APPEND_OTHER, ISO_PASS)
+    iso_every_dynamic(s, ISO_B_MOR_SAME_FILE, ISO_FAIL)
+    iso_every_dynamic(s, ISO_B_MOR_ELSEWHERE, ISO_PASS)
+    iso_every_dynamic(s, ISO_B_DROP_FILE, ISO_FAIL)
+
+
+def test_snapshot_dynamic_partition_overwrite() raises:
+    """At SNAPSHOT `DynamicOverwrite` sets only
+    `validateNoConflictingDeletes`: an eu append lands, an eu delete does
+    not."""
+    var s = ISOLATION_SNAPSHOT
+    iso_every_dynamic(s, ISO_B_APPEND_MATCH, ISO_PASS)
+    iso_every_dynamic(s, ISO_B_MOR_SAME_FILE, ISO_FAIL)
+
+
+# ── appends never conflict ──────────────────────────────────────────────────
+def test_concurrent_appends_never_conflict() raises:
+    """`BatchAppend` and `MergeAppend`/`FastAppend` validate nothing: an append
+    from a stale table lands on top of any concurrent commit, whatever the
+    table's isolation level says."""
+    for v in [2, 3]:
+        var props = Dict[String, String]()
+        props[PROP_DELETE_ISOLATION] = ISOLATION_SERIALIZABLE
+        var w = iso_setup(ISO_FS, "appends" + String(v), v, True, props^)
+        var stale = w.load()
+        iso_act(w, ISO_B_APPEND_MATCH, True)
+        iso_act(w, ISO_B_MOR_SAME_FILE, True)
+        var b_head = w.load().metadata.current_snapshot_id
+        _ = stale.append(iso_one(iso_region_rows("eu", [400, 401])))
+        var after = w.load()
+        assert_equal(
+            after.metadata.current_snapshot().parent_snapshot_id, b_head
+        )
+        var ids = iso_ids_of(after)
+        assert_true(iso_has_id(ids, 400) and iso_has_id(iso_eu_ids(after), 1))
+
+
+# ── levels, history, branches ───────────────────────────────────────────────
+def test_isolation_level_properties() raises:
+    """`write.delete.isolation-level` and its siblings: `serializable` when
+    unset, case-insensitive (Java's `IsolationLevel.fromName`), and anything
+    else refused."""
+    var props = Dict[String, String]()
+    assert_equal(delete_isolation_level(props), ISOLATION_SERIALIZABLE)
+    assert_equal(update_isolation_level(props), ISOLATION_SERIALIZABLE)
+    assert_equal(merge_isolation_level(props), ISOLATION_SERIALIZABLE)
+    props[PROP_DELETE_ISOLATION] = "SNAPSHOT"
+    props[PROP_UPDATE_ISOLATION] = "snapshot"
+    props[PROP_MERGE_ISOLATION] = "Serializable"
+    assert_equal(delete_isolation_level(props), ISOLATION_SNAPSHOT)
+    assert_equal(update_isolation_level(props), ISOLATION_SNAPSHOT)
+    assert_equal(merge_isolation_level(props), ISOLATION_SERIALIZABLE)
+    props[PROP_DELETE_ISOLATION] = "read-committed"
+    var refused = False
+    try:
+        _ = delete_isolation_level(props)
+    except e:
+        refused = True
+        assert_true("read-committed" in String(e), String(e))
+        assert_false(is_validation_failure(e))
+    assert_true(refused)
+    refused = False
+    try:
+        _ = parse_isolation_level("none")
+    except:
+        refused = True
+    assert_true(refused)
+
+
+def test_the_table_property_picks_the_level() raises:
+    """`write.delete.isolation-level=snapshot` on the table: the matching
+    append that refuses a serializable delete passes, and a per-call
+    `serializable` overrides the property again."""
+    for kind in iso_catalogs():
+        for override in [String(""), ISOLATION_SERIALIZABLE]:
+            var props = Dict[String, String]()
+            props[PROP_DELETE_ISOLATION] = ISOLATION_SNAPSHOT
+            props[PROP_DELETE_MODE] = MODE_MERGE_ON_READ
+            var w = iso_setup(
+                kind,
+                "prop_" + (override if override != "" else "unset"),
+                3,
+                True,
+                props^,
+            )
+            var a = w.load()
+            var planned = plan_delete_where(
+                a.io, a.metadata, ISO_A_DELETE, String(""), override
+            )
+            assert_equal(
+                planned.check.level,
+                ISOLATION_SNAPSHOT if override == "" else override,
+            )
+            iso_act(w, ISO_B_APPEND_MATCH, True)
+            var b_head = w.load().metadata.current_snapshot_id
+            _ = iso_expect(
+                w, a, planned, b_head, override != "", kind + " " + override
+            )
+
+
+def test_delete_where_uses_the_level() raises:
+    """The catalogs' own `delete_where` on a stale filesystem table: plans
+    once, loses the race to B's matching append, and is refused at the
+    default level — the behaviour change this issue makes — while
+    `isolation_level="snapshot"` lands it."""
+    var w = iso_setup(ISO_FS, "delete_where", 3, True)
+    var stale = w.load()
+    var stale2 = w.load()
+    iso_act(w, ISO_B_APPEND_MATCH, True)
+    var refused = False
+    try:
+        _ = stale.delete_where(ISO_A_DELETE, MODE_MERGE_ON_READ)
+    except e:
+        refused = True
+        assert_true(is_validation_failure(e), String(e))
+    assert_true(refused, "the default level is serializable")
+    var n = stale2.delete_where(
+        ISO_A_DELETE, MODE_MERGE_ON_READ, isolation_level=ISOLATION_SNAPSHOT
+    )
+    assert_equal(n, 1)
+    var eu = iso_eu_ids(w.load())
+    assert_false(iso_has_id(eu, 0))
+    assert_true(iso_has_id(eu, 1) and iso_has_id(eu, 2), "B's rows survive")
+
+
+def test_a_start_that_is_not_an_ancestor_is_refused() raises:
+    """`BaseRowDelta.validate` checks `SnapshotUtil.isAncestorOf(parent,
+    startingSnapshotId)`, and `validationHistory` refuses a history that does
+    not end at the start. B rolls `main` back past A's starting snapshot,
+    so what happened in between cannot be determined: refused."""
+    var w = iso_setup(ISO_FS, "ancestry", 3, True)
+    var a = w.load()
+    var start = a.metadata.current_snapshot()
+    var planned = plan_delete_where(
+        a.io, a.metadata, ISO_A_DELETE, MODE_MERGE_ON_READ, ISOLATION_SNAPSHOT
+    )
+    var b = w.load()
+    var m = ManageSnapshots()
+    m.replace_branch("main", start.parent_snapshot_id)
+    _ = b.manage_snapshots(m)
+    var refused = False
+    try:
+        a.commit_planned(planned)
+    except e:
+        refused = True
+        assert_true(is_validation_failure(e), String(e))
+        assert_true("cannot determine the history" in String(e), String(e))
+    assert_true(refused)
+
+
+def test_a_branch_is_validated_on_its_own_history() raises:
+    """A delete planned on branch `audit` walks `audit`'s ancestors only
+    (`validationHistory` from the branch head, as `SnapshotProducer` passes
+    the target branch's parent): a matching append to `main` is no conflict,
+    a matching append to `audit` is."""
+    for to_audit in [False, True]:
+        var w = iso_setup(ISO_FS, "branch" + String(to_audit), 3, True)
+        var t = w.load()
+        var m = ManageSnapshots()
+        m.create_branch("audit")
+        _ = t.manage_snapshots(m)
+        var a = w.load()
+        var planned = plan_delete_where(
+            a.io,
+            branch_state(a.metadata, "audit"),
+            ISO_A_DELETE,
+            MODE_MERGE_ON_READ,
+            ISOLATION_SERIALIZABLE,
+        )
+        var b = w.load()
+        _ = b.append(
+            iso_one(iso_region_rows("eu", [1, 2])),
+            String("audit") if to_audit else String("main"),
+        )
+        var refused = False
+        try:
+            a.commit_planned(planned, "audit")
+        except e:
+            refused = True
+            assert_true(is_validation_failure(e), String(e))
+        assert_equal(refused, to_audit)
+
+
+def test_rest_409_reapplies_the_same_change() raises:
+    """A plain lost race is still retried. The ISO_REST mock answers 409 to the
+    first commit of a `conflict_once` table; the reload finds nothing in
+    between, so validation passes and the same planned files are sent
+    again — the deletion vector A wrote is the one that lands."""
+    if getenv("ICEBERG_TEST_REST", "") == "":
+        print("  (skipped: no ICEBERG_TEST_REST)")
+        return
+    var w = IsoWriters(ISO_REST, "x")
+    w.name = iso_unique("conflict_once_iso_")
+    w.create(True, 3, Dict[String, String]())
+    w.append(iso_seed_rows(0, 10))
+    var a = w.load()
+    var planned = plan_delete_where(
+        a.io,
+        a.metadata,
+        ISO_A_DELETE,
+        MODE_MERGE_ON_READ,
+        ISOLATION_SERIALIZABLE,
+    )
+    var dv = planned.files.added_deletes[0].file_path
+    _ = iso_rest_catalog().commit_planned(w.ns, w.name, planned)
+    var after = w.load()
+    assert_false(iso_has_id(iso_ids_of(after), 0))
+    var tasks = after.scan().plan_files()
+    var found = False
+    for k in range(len(tasks)):
+        for j in range(len(tasks[k].delete_files)):
+            if tasks[k].delete_files[j].file_path == dv:
+                found = True
+    assert_true(found, "the planned deletion vector is the one committed")
+
+
 # ── remove_orphan_files ─────────────────────────────────────────────────────
 # What it deletes, what it never deletes, and when it refuses to delete
 # anything. Local tables live under $ICEBERG_TEST_ORPHAN_ROOT (a temporary

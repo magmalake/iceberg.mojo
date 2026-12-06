@@ -27,10 +27,13 @@ from parquet import RecordBatch
 
 from ..append import AppendResult, prepare_append
 from ..delete import (
-    prepare_delete,
+    plan_delete_where,
+    plan_dynamic_partition_overwrite,
+    plan_overwrite,
     prepare_dynamic_partition_overwrite,
     prepare_overwrite,
 )
+from ..isolation import PlannedChange, apply_planned
 from ..io import FileIO
 from ..json import json_quote, parse_json, substr
 from ..manifest import DataFile
@@ -617,6 +620,7 @@ struct RestCatalog(Copyable, Movable):
         mode: String,
         retries: Int,
         branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
     ) raises -> Table:
         """A delete or an overwrite, committed the way an append is — to
         `branch`, planned against its head, when it is not `main`.
@@ -628,16 +632,36 @@ struct RestCatalog(Copyable, Movable):
         same too, and one 409 reload re-plans the whole operation against the
         new parent, because a delete planned against a snapshot that has moved
         may now be missing rows a concurrent writer added.
+
+        That re-planning is what an overwrite without an `isolation_level`
+        still does. A delete, and an overwrite with one, are planned once and
+        committed by `commit_planned`'s rules instead.
         """
         var loaded = self.load_table(namespace, table)
+        if kind == COMMIT_DELETE or isolation_level != "":
+            var state = branch_state(loaded.metadata, branch)
+            var planned: PlannedChange
+            if kind == COMMIT_DELETE:
+                planned = plan_delete_where(
+                    loaded.io, state, filter_dsl, mode, isolation_level
+                )
+            elif kind == COMMIT_OVERWRITE:
+                planned = plan_overwrite(
+                    loaded.io, state, batches, filter_dsl, isolation_level
+                )
+            else:
+                planned = plan_dynamic_partition_overwrite(
+                    loaded.io, state, batches, isolation_level
+                )
+            return self._commit_planned_on(
+                loaded^, namespace, table, planned, retries, branch
+            )
         var key = uuid4()
         var attempt = 0
         while True:
             var result: AppendResult
             var state = branch_state(loaded.metadata, branch)
-            if kind == COMMIT_DELETE:
-                result = prepare_delete(loaded.io, state, filter_dsl, mode)
-            elif kind == COMMIT_OVERWRITE:
+            if kind == COMMIT_OVERWRITE:
                 result = prepare_overwrite(
                     loaded.io, state, batches, filter_dsl
                 )
@@ -670,6 +694,92 @@ struct RestCatalog(Copyable, Movable):
                 # A fresh key: this is a *different* commit now, planned
                 # against a different parent, and must not be deduplicated
                 # against the one the server refused.
+                key = uuid4()
+                loaded = self.load_table(namespace, table)
+                continue
+            if resp.status >= 500:
+                raise Error(
+                    "iceberg: CommitStateUnknown — the commit of "
+                    + namespace
+                    + "."
+                    + table
+                    + " returned "
+                    + String(resp.status)
+                    + " and may or may not have been applied; reload the"
+                    + " table before retrying: "
+                    + resp.body_excerpt(200)
+                )
+            var err = rest_error("commit " + namespace + "." + table, resp)
+            raise err^
+
+    def commit_planned(
+        self,
+        namespace: String,
+        table: String,
+        planned: PlannedChange,
+        retries: Int = 4,
+        branch: String = MAIN_BRANCH,
+    ) raises -> Table:
+        """Commit a change planned once (`plan_delete`, `plan_overwrite`,
+        `plan_dynamic_partition_overwrite`) on a state of the table that may
+        be older than the catalog's.
+
+        Each attempt checks the commits since the change's starting snapshot
+        against the head of `branch` (`isolation.apply_planned`) and sends
+        the same files on top of it. A 409 reloads and tries again; a
+        validation failure raises at once, before anything is sent.
+        """
+        return self._commit_planned_on(
+            self.load_table(namespace, table),
+            namespace,
+            table,
+            planned,
+            retries,
+            branch,
+        )
+
+    def _commit_planned_on(
+        self,
+        var loaded: Table,
+        namespace: String,
+        table: String,
+        planned: PlannedChange,
+        retries: Int,
+        branch: String,
+    ) raises -> Table:
+        var key = uuid4()
+        var attempt = 0
+        while True:
+            var result = onto_branch(
+                apply_planned(
+                    loaded.io, branch_state(loaded.metadata, branch), planned
+                ),
+                loaded.metadata,
+                branch,
+            )
+            var body = commit_append_body(
+                namespace, table, loaded.metadata, result
+            )
+            var resp = self._commit(
+                namespace, table, body, key, "commit " + table
+            )
+            if resp.ok():
+                var out = loaded.copy()
+                var doc = parse_json(resp.text())
+                var loc = doc.opt_string(doc.root, "metadata-location", "")
+                var meta = doc.get(doc.root, "metadata")
+                if meta >= 0 and not doc.is_null(meta):
+                    out.metadata = TableMetadata.from_json(doc, meta)
+                else:
+                    out.metadata = result.metadata.copy()
+                if loc != "":
+                    out.metadata.metadata_file_location = loc
+                    out.metadata_location = loc^
+                return out^
+            if resp.status == 409 and attempt < retries:
+                attempt += 1
+                # A fresh key: the snapshot sent next is a different one,
+                # on a different parent.
                 key = uuid4()
                 loaded = self.load_table(namespace, table)
                 continue
@@ -943,8 +1053,11 @@ struct RestCatalog(Copyable, Movable):
         mode: String = String(""),
         retries: Int = 4,
         branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
     ) raises -> Table:
-        """`DELETE FROM t WHERE <filter>`, committed through the catalog."""
+        """`DELETE FROM t WHERE <filter>`, committed through the catalog,
+        checked at `isolation_level` (else `write.delete.isolation-level`,
+        else `serializable`) against whatever was committed in between."""
         return self.commit_change(
             namespace,
             table,
@@ -954,6 +1067,7 @@ struct RestCatalog(Copyable, Movable):
             mode,
             retries,
             branch,
+            isolation_level,
         )
 
     def overwrite(
@@ -964,8 +1078,11 @@ struct RestCatalog(Copyable, Movable):
         filter_dsl: String = String('["true"]'),
         retries: Int = 4,
         branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
     ) raises -> Table:
-        """Delete what the filter matches and add `batches`, in one snapshot."""
+        """Delete what the filter matches and add `batches`, in one snapshot.
+        With an `isolation_level`, checked against what was committed in
+        between rather than re-planned."""
         return self.commit_change(
             namespace,
             table,
@@ -975,6 +1092,7 @@ struct RestCatalog(Copyable, Movable):
             String(""),
             retries,
             branch,
+            isolation_level,
         )
 
     def dynamic_partition_overwrite(
@@ -984,8 +1102,10 @@ struct RestCatalog(Copyable, Movable):
         batches: List[RecordBatch],
         retries: Int = 4,
         branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
     ) raises -> Table:
-        """Replace exactly the partitions the new rows land in."""
+        """Replace exactly the partitions the new rows land in. With an
+        `isolation_level`, as `overwrite`."""
         return self.commit_change(
             namespace,
             table,
@@ -995,6 +1115,7 @@ struct RestCatalog(Copyable, Movable):
             String(""),
             retries,
             branch,
+            isolation_level,
         )
 
     def append(
