@@ -13441,6 +13441,177 @@ def test_rest_refs() raises:
         _ = catalog.manage_snapshots(String("wr"), String("refs_a"), u)
 
 
+def test_glue_refs() raises:
+    """Through the Glue mock, which checks every signature and `VersionId`:
+    branch and tag management, and every write to a branch, with `main` and
+    the tag left where they were; a write to a tag is refused and commits
+    nothing."""
+    if getenv("ICEBERG_TEST_GLUE", "") == "":
+        print("  (skipped: no ICEBERG_TEST_GLUE)")
+        return
+    var cat = iso_glue_catalog()
+    var ns = iso_unique("refs_")
+    cat.create_namespace(ns)
+    var schema = Schema.parse(WRITE_SCHEMA)
+    # Partitioned by region, for the dynamic partition overwrite.
+    var spec = PartitionSpec(
+        0,
+        [
+            PartitionField.single(
+                2, 1000, String("region"), parse_transform("identity")
+            )
+        ],
+    )
+    _ = cat.create_table(ns, "t", schema, spec)
+    var first = List[RecordBatch]()
+    first.append(write_batch(schema, 0, 6))
+    _ = cat.append(ns, "t", first)
+    var s0 = cat.load_table(ns, "t").metadata.current_snapshot_id
+
+    var m = ManageSnapshots()
+    m.create_branch("dev")
+    m.create_tag("v1", s0)
+    m.set_min_snapshots_to_keep("dev", 2)
+    m.set_max_ref_age_ms("v1", 5000)
+    var after = cat.manage_snapshots(ns, "t", m)
+    assert_equal(_ref_of(after.metadata, "dev").snapshot_id, s0)
+    assert_equal(_ref_of(after.metadata, "v1").max_ref_age_ms, 5000)
+    var g = cat.get_glue_table(ns, "t")
+    assert_equal(g.metadata_location(), after.metadata_location)
+
+    # Every write, to a branch: dev exists, new and dyn do not yet.
+    var more = List[RecordBatch]()
+    more.append(write_batch(schema, 100, 2))
+    _ = cat.append(ns, "t", more, branch="dev")
+    _ = cat.delete_where(ns, "t", '["=","id",0]', branch="dev")
+    _ = cat.update(ns, "t", '["=","id",2]', '{"amount":1.0}', branch="dev")
+    _ = cat.merge(
+        ns, "t", um_source(schema, [3, 300], "eu"), [String("id")], branch="dev"
+    )
+    var ow = List[RecordBatch]()
+    ow.append(write_batch(schema, 200, 1))
+    _ = cat.overwrite(ns, "t", ow, '["=","id",1]', branch="new")
+    var dyn = List[RecordBatch]()
+    dyn.append(write_batch(schema, 500, 2))
+    _ = cat.dynamic_partition_overwrite(ns, "t", dyn, branch="dyn")
+    var back = cat.load_table(ns, "t")
+    assert_equal(back.metadata.current_snapshot_id, s0)
+    assert_equal(len(back.metadata.snapshot_log), 1, "only main is logged")
+    assert_equal(_ids_on(back, "main"), _range_ids(0, 6))
+    assert_equal(_ids_on(back, "v1"), _range_ids(0, 6))
+    assert_equal(_ids_on(back, "dev"), [1, 2, 3, 4, 5, 100, 101, 300])
+    assert_equal(_ids_on(back, "new"), [0, 2, 3, 4, 5, 200])
+    # 500 is eu and 501 us: those two partitions (ids 0, 1, 5) are replaced.
+    assert_equal(_ids_on(back, "dyn"), [2, 3, 4, 500, 501])
+    var dev = _ref_of(back.metadata, "dev")
+    assert_equal(dev.min_snapshots_to_keep, 2, "retention kept")
+    assert_equal(
+        back.metadata.snapshot_by_id(
+            _ref_of(back.metadata, "new").snapshot_id
+        ).parent_snapshot_id,
+        s0,
+    )
+
+    # A tag is no target: refused, and nothing is committed.
+    var loc = back.metadata_location
+    with assert_raises(contains="v1 is a tag, not a branch"):
+        _ = cat.append(ns, "t", more, branch="v1")
+    with assert_raises(contains="v1 is a tag, not a branch"):
+        _ = cat.delete_where(ns, "t", '["=","id",3]', branch="v1")
+    with assert_raises(contains="v1 is a tag, not a branch"):
+        _ = cat.overwrite(ns, "t", more, branch="v1")
+    with assert_raises(contains="v1 is a tag, not a branch"):
+        _ = cat.update(ns, "t", '["=","id",2]', '{"amount":1.0}', branch="v1")
+    with assert_raises(contains="v1 is a tag, not a branch"):
+        _ = cat.merge(
+            ns, "t", um_source(schema, [3], "eu"), [String("id")], branch="v1"
+        )
+    with assert_raises(contains="v1 is a tag, not a branch"):
+        _ = cat.dynamic_partition_overwrite(ns, "t", dyn, branch="v1")
+    assert_equal(cat.get_glue_table(ns, "t").metadata_location(), loc)
+    var again = ManageSnapshots()
+    again.create_tag("v1", s0)
+    with assert_raises(contains="ref v1 already exists"):
+        _ = cat.manage_snapshots(ns, "t", again)
+
+    # Rename, drop, fast-forward main; then replace and drop a branch.
+    var r = ManageSnapshots()
+    r.rename_branch("new", "renamed")
+    r.drop_tag("v1")
+    r.fast_forward("main", "dev")
+    _ = cat.manage_snapshots(ns, "t", r)
+    var last = cat.load_table(ns, "t")
+    assert_equal(last.metadata.ref_index("new"), -1)
+    assert_equal(last.metadata.ref_index("v1"), -1)
+    assert_equal(last.metadata.current_snapshot_id, dev.snapshot_id)
+    assert_equal(_ids_on(last, "main"), [1, 2, 3, 4, 5, 100, 101, 300])
+    assert_equal(_ids_on(last, "renamed"), [0, 2, 3, 4, 5, 200])
+    var rp = ManageSnapshots()
+    rp.replace_branch("renamed", s0)
+    rp.drop_branch("dyn")
+    _ = cat.manage_snapshots(ns, "t", rp)
+    last = cat.load_table(ns, "t")
+    assert_equal(_ids_on(last, "renamed"), _range_ids(0, 6))
+    assert_equal(last.metadata.ref_index("dyn"), -1)
+
+    # No change commits nothing: the Glue version stays.
+    var version = cat.get_glue_table(ns, "t").version_id
+    _ = cat.manage_snapshots(ns, "t", ManageSnapshots())
+    var same = cat.get_glue_table(ns, "t")
+    assert_equal(same.version_id, version)
+    assert_equal(same.metadata_location(), last.metadata_location)
+
+
+def test_glue_refs_conflict_is_retried() raises:
+    """`conflict_once`: another writer moves the Glue version just before the
+    first `UpdateTable`. A ref change, and a write to a branch, reload and
+    land exactly once. Each table is made under another name and renamed
+    onto the rigged one, so the rigged update is the one under test."""
+    if getenv("ICEBERG_TEST_GLUE", "") == "":
+        print("  (skipped: no ICEBERG_TEST_GLUE)")
+        return
+    var cat = iso_glue_catalog()
+    var ns = iso_unique("refscf_")
+    cat.create_namespace(ns)
+    var schema = Schema.parse(WRITE_SCHEMA)
+    for which in range(2):
+        var src = String("src_") + String(which)
+        var rigged = String("conflict_once_refs") if which == 0 else String(
+            "conflict_once_branch"
+        )
+        _ = cat.create_table(ns, src, schema)
+        var rows = List[RecordBatch]()
+        rows.append(write_batch(schema, 0, 4))
+        _ = cat.append(ns, src, rows)
+        _ = cat.rename_table(ns, src, ns, rigged)
+        var before = cat.load_table(ns, rigged)
+        var s0 = before.metadata.current_snapshot_id
+        var n_snapshots = len(before.metadata.snapshots)
+        if which == 0:
+            var m = ManageSnapshots()
+            m.create_tag("t1", s0)
+            m.create_branch("dev")
+            _ = cat.manage_snapshots(ns, rigged, m)
+        else:
+            var more = List[RecordBatch]()
+            more.append(write_batch(schema, 100, 2))
+            _ = cat.append(ns, rigged, more, branch="dev")
+        var back = cat.load_table(ns, rigged)
+        assert_equal(
+            cat.get_glue_table(ns, rigged).metadata_location(),
+            back.metadata_location,
+        )
+        assert_equal(back.metadata.current_snapshot_id, s0)
+        assert_equal(_ids_on(back, "main"), _range_ids(0, 4))
+        if which == 0:
+            assert_equal(_ref_of(back.metadata, "t1").snapshot_id, s0)
+            assert_equal(_ref_of(back.metadata, "dev").snapshot_id, s0)
+            assert_equal(len(back.metadata.snapshots), n_snapshots)
+        else:
+            assert_equal(_ids_on(back, "dev"), [0, 1, 2, 3, 100, 101])
+            assert_equal(len(back.metadata.snapshots), n_snapshots + 1)
+
+
 # ── isolation levels: two writers (`iceberg.isolation`, #119) ──────────────
 #
 # Every case has the same shape. Writer A loads the table and plans a change on
