@@ -13776,8 +13776,9 @@ def test_glue_refs_conflict_is_retried() raises:
 # and A either lands on B's head with the files it planned or is refused with a
 # validation failure that names B's snapshot.
 #
-# There is no Java here to run the same two writers against, so each expected
-# outcome is derived from the Java rules by reading them, and every test says
+# Each expected outcome here is derived from the Java rules by reading them
+# (`test_isolation_matches_java`, at the end of the file, checks the same rules
+# against outcomes recorded from Java itself), and every test says
 # which method it follows: `MergingSnapshotProducer.validateAddedDataFiles`,
 # `validateDataFilesExist`, `validateNoNewDeletesForDataFiles`,
 # `validateDeletedDataFiles`, `validateNoNewDeleteFiles`, `validateAddedDVs`
@@ -15808,6 +15809,226 @@ def test_update_and_merge_use_their_level_properties() raises:
     var stale = w.load()
     iso_act(w, ISO_B_APPEND_MATCH, True)
     assert_equal(stale.update(ISO_A_DELETE, '{"id":1000}'), 1)
+
+
+# ── isolation levels against Java (#141) ────────────────────────────────────
+# tests/fixtures/isolation_oracle.tsv holds what the Java Iceberg library
+# (tools/isolation_oracle/IsolationOracle.java, with the validations Spark
+# turns on) decides for each two-writer case: A plans a delete, update,
+# merge, overwrite or dynamic partition overwrite on the seed table (the
+# `iso_setup` one: ids 0..9, then 10..19), B commits one of twelve changes,
+# then A commits — accepted, or refused by a validation. Here the same cases
+# run through iceberg.mojo, without a catalog: B's change and A's are
+# prepared on the seed metadata (`apply_planned`), so each table is seeded
+# once and every case is one validation. Where iceberg.mojo knowingly differs
+# from Java the fixture's `expect` column says so and `note` names the reason,
+# which the fixture's header explains: the one there is, `merge_filter`, is
+# the MERGE conflict-detection filter (Spark's `true`, iceberg.mojo's source
+# keys). Regenerate the fixture with `bash tools/isolation_oracle/run.sh`.
+
+from iceberg.delete import write_rows
+from iceberg.isolation import apply_planned
+
+comptime ORACLE_FIXTURE = String("tests/fixtures/isolation_oracle.tsv")
+
+
+def oracle_b_metadata(
+    io: FileIO, m0: TableMetadata, action: String, partitioned: Bool
+) raises -> TableMetadata:
+    """The table metadata after writer B's `action` on `m0`."""
+    if action.startswith("append_"):
+        var batch: RecordBatch
+        if action == "append_eu_1_2":
+            batch = iso_region_rows("eu", [1, 2])
+        elif action == "append_us_1_2":
+            batch = iso_region_rows("us", [1, 2])
+        elif action == "append_eu_100_101":
+            batch = iso_region_rows("eu", [100, 101])
+        elif action == "append_eu_500":
+            batch = iso_region_rows("eu", [500])
+        elif action == "append_eu_501":
+            batch = iso_region_rows("eu", [501])
+        else:
+            raise Error("unknown action " + action)
+        var files = write_rows(io, m0, iso_one(batch^))
+        return prepare_append(
+            io, m0, files^, Dict[String, String]()
+        ).metadata.copy()
+    var mode = MODE_MERGE_ON_READ
+    if action.startswith("cow_"):
+        mode = MODE_COPY_ON_WRITE
+    var filter_dsl: String
+    if action.endswith("row5"):
+        filter_dsl = '["=","id",5]'
+    elif action.endswith("row10"):
+        filter_dsl = '["=","id",10]'
+    elif action.endswith("row11"):
+        filter_dsl = '["=","id",11]'
+    elif action == "drop_target_file":
+        mode = MODE_COPY_ON_WRITE
+        if partitioned:
+            filter_dsl = '["and",["=","region","eu"],["<","id",9]]'
+        else:
+            filter_dsl = '["<","id",10]'
+    else:
+        raise Error("unknown action " + action)
+    var planned = plan_delete_where(
+        io, m0, filter_dsl, mode, ISOLATION_SNAPSHOT
+    )
+    return apply_planned(io, m0, planned).metadata.copy()
+
+
+def oracle_plan_a(
+    io: FileIO,
+    m0: TableMetadata,
+    op: String,
+    mode: String,
+    level: String,
+) raises -> PlannedChange:
+    """Writer A's change, planned on `m0`: the operations
+    `IsolationOracle.writerA` mirrors."""
+    if op == "delete":
+        return plan_delete_where(io, m0, ISO_A_DELETE, mode, level)
+    if op == "update":
+        return plan_update_where(
+            io, m0, ISO_A_DELETE, '{"id":1000}', mode, level
+        )
+    if op == "merge_id":
+        return plan_merge_on(
+            io, m0, iso_region_rows("eu", [0, 500]), [String("id")], mode, level
+        )
+    if op == "merge_id_region":
+        var schema = Schema.parse(ISO_SCHEMA)
+        var ids = ColumnBuilder.of(schema, 1)
+        var region = ColumnBuilder.of(schema, 2)
+        ids.add(Datum.long_(0))
+        region.add(Datum.string_("eu"))
+        ids.add(Datum.long_(501))
+        region.add(Datum.string_("us"))
+        return plan_merge_on(
+            io,
+            m0,
+            batch_of([ids^, region^]),
+            [String("id"), String("region")],
+            mode,
+            level,
+        )
+    var fresh = iso_one(iso_region_rows("eu", [200, 201]))
+    if op == "overwrite":
+        return plan_overwrite(io, m0, fresh, ISO_A_OVERWRITE, level)
+    if op == "dynamic_overwrite":
+        return plan_dynamic_partition_overwrite(io, m0, fresh, level)
+    raise Error("unknown operation " + op)
+
+
+def oracle_outcome(
+    io: FileIO, after_b: TableMetadata, planned: PlannedChange
+) raises -> String:
+    try:
+        _ = apply_planned(io, after_b, planned)
+    except e:
+        if not is_validation_failure(e):
+            raise e^
+        return String("refuse")
+    return String("accept")
+
+
+def test_isolation_matches_java() raises:
+    """Every case of the fixture, through iceberg.mojo: it must decide as
+    the fixture's `expect` says (Java's outcome, or a named known
+    difference), and always as Java does given iceberg.mojo's own
+    conflict-detection filter (`java_mojo_filter`)."""
+    var lines = open(ORACLE_FIXTURE, "r").read().split("\n")
+    var rows = List[List[String]]()
+    var header = List[String]()
+    for k in range(len(lines)):
+        var line = String(lines[k])
+        if line == "" or line.startswith("#"):
+            continue
+        var cells = List[String]()
+        for c in line.split("\t"):
+            cells.append(String(c))
+        if len(header) == 0:
+            header = cells^
+            continue
+        rows.append(cells^)
+    assert_true(len(rows) > 500, "the fixture has its cases")
+    var col = Dict[String, Int]()
+    for k in range(len(header)):
+        col[header[k]] = k
+
+    var mismatches = List[String]()
+    var checked = 0
+    for layout in [String("partitioned"), String("unpartitioned")]:
+        for v in [2, 3]:
+            var partitioned = layout == "partitioned"
+            var name = "oracle_" + String(layout[byte=0]) + String(v)
+            var w = iso_setup(ISO_FS, name, v, partitioned)
+            var t = w.load()
+            var after_b = Dict[String, TableMetadata]()
+            var plans = Dict[String, PlannedChange]()
+            for r in range(len(rows)):
+                ref row = rows[r]
+                if row[col["layout"]] != layout or row[
+                    col["version"]
+                ] != "v" + String(v):
+                    continue
+                var b = row[col["b"]]
+                var plan_key = (
+                    row[col["op"]]
+                    + " "
+                    + row[col["mode"]]
+                    + " "
+                    + row[col["level"]]
+                )
+                if b not in after_b:
+                    after_b[b] = oracle_b_metadata(
+                        t.io, t.metadata, b, partitioned
+                    )
+                if plan_key not in plans:
+                    var mode = row[col["mode"]]
+                    plans[plan_key] = oracle_plan_a(
+                        t.io,
+                        t.metadata,
+                        row[col["op"]],
+                        String("") if mode == "-" else mode,
+                        row[col["level"]],
+                    )
+                var got = oracle_outcome(t.io, after_b[b], plans[plan_key])
+                var java = row[col["java"]]
+                var same_filter = row[col["java_mojo_filter"]]
+                var want = row[col["expect"]]
+                var note = row[col["note"]]
+                checked += 1
+                # A known difference is named, and is only ever the filter.
+                if note == "-":
+                    assert_equal(want, java, plan_key + " " + b)
+                else:
+                    assert_equal(note, "merge_filter", plan_key + " " + b)
+                    assert_equal(want, same_filter, plan_key + " " + b)
+                if got != want or got != same_filter:
+                    mismatches.append(
+                        plan_key
+                        + " "
+                        + layout
+                        + " v"
+                        + String(v)
+                        + " after "
+                        + b
+                        + ": iceberg.mojo "
+                        + got
+                        + ", expected "
+                        + want
+                        + " (java "
+                        + java
+                        + ", java_mojo_filter "
+                        + same_filter
+                        + ")"
+                    )
+    for k in range(len(mismatches)):
+        print("  ", mismatches[k])
+    assert_equal(checked, len(rows), "every case ran")
+    assert_equal(len(mismatches), 0, "cases that differ from the fixture")
 
 
 # ── Spark-written tables (tools/spark_oracle) ──────────────────────────────
