@@ -25,7 +25,8 @@ from iceberg.batch import (
     batch_of,
     batch_of_columns,
 )
-from iceberg.values import Datum
+from iceberg.types import P_DATE, P_TIME, P_TIMESTAMP, P_TIMESTAMPTZ
+from iceberg.values import Datum, hex_bytes, uuid_bytes
 from iceberg.catalog.sql import SqlCatalog
 from iceberg.manage_snapshots import ManageSnapshots
 from iceberg.schema import Schema
@@ -118,6 +119,28 @@ def make_geo_batch(schema: Schema, start: Int, n: Int) raises -> RecordBatch:
             geo.build(),
         ]
     )
+
+
+comptime DEFAULTS_SCHEMA_JSON = String(
+    '{"schema-id":0,"type":"struct","fields":['
+    '{"id":1,"name":"id","required":true,"type":"long"},'
+    '{"id":2,"name":"geo","required":false,"type":{"type":"struct","fields":['
+    '{"id":3,"name":"lat","required":false,"type":"double"}]}}]}'
+)
+
+
+def make_defaults_batch(
+    schema: Schema, start: Int, n: Int
+) raises -> RecordBatch:
+    """`db.defaults` rows in the schema it was created with: `id`, and `geo`
+    holding only `lat` — every later column is left to its default."""
+    var ids = ColumnBuilder.of(schema, 1)
+    var geo = NestedBuilder.of(schema, 2)
+    for k in range(n):
+        var i = start + k
+        ids.add(Datum.long_(Int64(i)))
+        geo.add('{"lat":' + String(Float64(i)) + "}")
+    return batch_of_columns([ids.build_tree(), geo.build()])
 
 
 def make_trimmed_batch(
@@ -228,6 +251,70 @@ def main() raises:
     d2.append(make_trimmed_batch(trimmed, 4, 3))
     _ = cat.append("db", "dm", d2)
     print("DELETED_MOVED db.dm " + trimmed.to_json())
+
+    # Column defaults (v3): three rows, then a column of each primitive type
+    # PyIceberg reads added with a default (`initial-default` and
+    # `write-default` both), one inside `geo`, two of them required; then
+    # `d_string` and `d_int` get new write-defaults, and two rows are
+    # appended in the original shape, without any of the new columns.
+    # PyIceberg must read the first three with each `initial-default` and
+    # the last two with each `write-default`. The values are the spec's own
+    # JSON single-value examples.
+    var dschema = Schema.parse(DEFAULTS_SCHEMA_JSON)
+    _ = cat.create_table(
+        "db",
+        "defaults",
+        dschema,
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        3,
+    )
+    var f1 = List[RecordBatch]()
+    f1.append(make_defaults_batch(dschema, 0, 3))
+    _ = cat.append("db", "defaults", f1)
+    var dv = UpdateSchema()
+    dv.add_column("d_bool", "boolean", default=Datum.bool_(True))
+    dv.add_column("d_int", "int", required=True, default=Datum.int_(34))
+    dv.add_column("d_long", "long", default=Datum.long_(-5))
+    dv.add_column("d_float", "float", default=Datum.float_(1.1))
+    dv.add_column("d_double", "double", default=Datum.double_(0.1))
+    dv.add_column("d_decimal", "decimal(9, 2)", default=Datum.string_("14.20"))
+    dv.add_column("d_date", "date", default=Datum.integral(P_DATE, 17486))
+    dv.add_column("d_time", "time", default=Datum.integral(P_TIME, 81068123456))
+    dv.add_column(
+        "d_ts",
+        "timestamp",
+        default=Datum.integral(P_TIMESTAMP, 1510871468123456),
+    )
+    dv.add_column(
+        "d_tstz",
+        "timestamptz",
+        default=Datum.integral(P_TIMESTAMPTZ, 1510871468123456),
+    )
+    dv.add_column(
+        "d_string", "string", required=True, default=Datum.string_("iceberg")
+    )
+    dv.add_column(
+        "d_uuid",
+        "uuid",
+        default=Datum.uuid_(uuid_bytes("f79c3e09-677c-4bbd-a479-3f349cb785e7")),
+    )
+    dv.add_column(
+        "d_fixed", "fixed[4]", default=Datum.fixed_(hex_bytes("000102ff"))
+    )
+    dv.add_column(
+        "d_binary", "binary", default=Datum.binary_(hex_bytes("0000ff"))
+    )
+    dv.add_nested_column("geo", "alt", "double", default=Datum.double_(0.5))
+    _ = cat.update_schema("db", "defaults", dv)
+    var dw = UpdateSchema()
+    dw.set_column_default("d_string", Datum.string_("later"))
+    dw.set_column_default("d_int", Datum.int_(35))
+    var defaulted = cat.update_schema("db", "defaults", dw).metadata.schema()
+    var f2 = List[RecordBatch]()
+    f2.append(make_defaults_batch(dschema, 3, 2))
+    _ = cat.append("db", "defaults", f2)
+    print("DEFAULTS db.defaults " + defaulted.to_json())
 
     # Partition spec evolution through the catalog: six rows by region,
     # then `region` removed and `bucket[4](id)` added, then six more.

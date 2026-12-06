@@ -165,6 +165,7 @@ self-checked — the expected values come from them, never from this code. See
 | **(l)** Puffin footer vs the manifest's `content_offset` | the spec's "must exactly match" | ✅ 2 / 2 blobs |
 | **(m′)** Nested schema evolution — a field added, renamed and promoted **inside a struct** | PyIceberg | ✅ `addr.country` null in the older file, `addr.city`→`addr.town` found by id, `addr.zip` `int`→`long` reading 7 000 000 000 |
 | **(m″)** A partition field whose `source-id` is a nested leaf, `identity(addr.city)` | PyIceberg | ✅ written *and* read; the partition filter prunes files on the nested leaf |
+| **(m‴)** Column defaults **we set** (v3) — `initial-default` and `write-default` | PyIceberg, against the spec's JSON examples | ✅ **14 primitive types** and a field inside a struct: both defaults parse to the spec's values; rows written before the columns existed read the `initial-default`, rows we appended without them hold the `write-default` |
 | **(m)** Column projection rules 2–5 — partition value, name mapping, `initial-default`, null | the spec | ✅ each reached by giving the reader a schema whose ids the file does not have |
 | **(n)** Tables **we write** — rows, snapshots, partition values, statistics | PyIceberg **and** DuckDB | ✅ **10 / 10 tables** (5 partition shapes × v2/v3), 18 rows each, cell-exact both ways |
 | **(o)** Row lineage on tables we write | **fastavro** + the v3 spec's rules | ✅ manifest-list `first_row_id`s tile `0..next-row-id` on all 5 shapes; data files inherit (null), as the spec requires. PyIceberg cannot check this — see below |
@@ -658,6 +659,8 @@ u.make_column_optional("region")
 u.update_column_type("qty", "long")              # int → long
 u.delete_column("legacy")                        # at any depth: "addr.zip"
 u.move_first("id")                               # or move_before / move_after
+u.add_column("qty", "int", required=True, default=Datum.int_(1))   # v3
+u.set_column_default("note", Datum.string_("n/a"))                 # v3
 var schema = table.update_schema(u)
 ```
 
@@ -681,12 +684,37 @@ difference instead of promoting — promote explicitly with
 `update_column_type`, so a caller passing a schema always hears about a type
 change.
 
-Only compatible changes: added columns are optional (old rows have no value,
-and there is no `initial-default` on the write side), and a type change is
-one of the spec's promotions. No data file is rewritten — an old file's
-missing column reads as null, by field id, and a promoted one is cast. A
-scan of the table as it is uses the current schema; a scan of a chosen
-snapshot uses the one it was written with, as in Java and PyIceberg.
+Only compatible changes: an added column is optional unless it has a
+default (old rows have no value of their own), and a type change is one of
+the spec's promotions. No data file is rewritten — an old file's missing
+column reads as its `initial-default`, else null, by field id, and a
+promoted one is cast. A scan of the table as it is uses the current schema; a
+scan of a chosen snapshot uses the one it was written with, as in Java and
+PyIceberg.
+
+**Column defaults** (format v3; a v1 or v2 table refuses them, as Java
+does). `add_column(..., default=)` and `add_nested_column(..., default=)` set
+both the `initial-default` — what rows written before the column existed
+read — and the `write-default`, and with a default the column may be
+`required=True`. `set_column_default(path, value)` changes the
+`write-default` only; the `initial-default` never changes once set, and a
+column the table was created with gets a `write-default` and no
+`initial-default`. An append whose batch has no column for a field writes its
+`write-default` in every row (inside a struct too), or null when the field
+is optional and has none, and fails for a required field with none; the
+file's value counts and bounds are those of the values written. A default
+is a `Datum` converted to the column's type where that loses nothing (an
+`int` for a `long`, a `float` for a `double`, a `double` for a `float` only
+when exact, the raw days, micros or nanos for a date, time or timestamp) or a string in the
+type's JSON form (`"2024-05-01"`, `"14.20"`), and is stored in the spec's
+JSON single-value form. A decimal default must have the column's scale, as
+Java's parser requires. Only primitive columns take a default: a struct,
+list or map default is refused, and so is one for `unknown`, `variant`,
+`geometry` or `geography`, which the spec says default to null. Where Java
+and PyIceberg differ, this follows Java: PyIceberg 0.11.1 sets defaults on
+any format version and checks nothing; Java refuses an `initial-default`
+below v3 (`Schema.checkCompatibility`), and here a `write-default` is
+refused below v3 too, since the spec has defaults only from v3 on.
 
 `delete_column`, `move_first`, `move_before` and `move_after` work at any
 depth, a list's element struct and a map's value struct included. A deleted
@@ -701,8 +729,10 @@ as Java does (PyIceberg does not), deleting a column the current partition
 spec or default sort order uses.
 
 `pixi run verify-sql-catalog` has PyIceberg read tables we evolved (a column
-added and one renamed; columns deleted and moved, nested ones included) and
-has us read tables PyIceberg evolved the same ways.
+added and one renamed; columns deleted and moved, nested ones included;
+columns of fourteen primitive types added with defaults, one inside a
+struct, and two write-defaults changed) and has us read tables PyIceberg evolved the same
+ways.
 
 ### Partition spec evolution
 
@@ -1128,7 +1158,7 @@ one from the conda `postgresql` package; no Docker).
 | Dynamic partition overwrite across partition specs | `UpdateSpec` changes a table's spec, and appends, deletes and overwrites work across specs; a dynamic partition overwrite is refused while live files use a spec other than the default, because their partitions cannot be compared with the new rows'. |
 | Writing **format version 1** | The v1 manifest schemas are generated and would be written, but nothing verifies them — v1 has no writers left to check against. v2 and v3 are gated end to end. |
 | A predicate *inside* a list or a map | `a.b > 5` on a struct leaf works; `tags.element = 'x'` is refused, because "the row matches" is not a question a per-row filter can answer about a repeated field. `is null` on the container itself does work. |
-| An `initial-default` that is itself a struct, list or map | A primitive default resolves at any depth, which is the case schema evolution produces. A nested default falls back to null — which is what the spec tells a reader that does not understand a default to do anyway. |
+| A default that is itself a struct, list or map | A primitive default resolves at any depth, on read and on write, which is the case schema evolution produces. `UpdateSchema` refuses to set a nested default, and a nested default in metadata someone else wrote falls back to null — which is what the spec tells a reader that does not understand a default to do anyway. |
 | Non-Parquet data files | ORC and Avro data files are rejected by name. Parquet is what every writer in reach produces. |
 | Brotli-compressed Parquet | No Brotli in Mojo. Everything else — uncompressed, Snappy, GZIP, ZSTD, LZ4 — works. |
 | Encryption | Neither Parquet modular encryption nor Iceberg's `encryption-keys` are applied. |
