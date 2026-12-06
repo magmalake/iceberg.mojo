@@ -26,6 +26,13 @@ across both; and `exp_v2`, that delete followed by an expiry. Each comes
 with `<name>.plans.json`, the files this library plans for three filters,
 for PyIceberg to plan too.
 
+Sixteen tables in the `upd` namespace, each seeded the same way and then
+changed once by a **row-level UPDATE or MERGE**: `upd_<mode>_<shape>_v<n>`
+sets `amount = 99.5, ok = true WHERE region = 'eu'`, and
+`mrg_<mode>_<shape>_v<n>` upserts ids 3, 100, 7 and 101 (region `emea`) on
+`id` — copy-on-write and merge-on-read, unpartitioned and
+`identity(region)`, v2 and v3.
+
 Two tables in the `lists` namespace, `prim_v2` and `prim_v3`, hold
 `list<primitive>` columns built by `ColumnBuilder` rather than from JSON, and
 `lists/rows.json` holds their rows.
@@ -39,7 +46,7 @@ rename, a fast-forward, a dropped tag, then an expiry that a tag survives
 
 Everything here goes through the public API: `FilesystemCatalog.create_table`,
 `Table.new_append()`, `commit()`, `delete_where()`, `overwrite()`,
-`dynamic_partition_overwrite()`.
+`dynamic_partition_overwrite()`, `update()`, `merge()`.
 
 `tools/verify_written.py` then reads every one of them with PyIceberg 0.11.1
 and DuckDB 1.5.5 and compares rows, snapshots, partition values and statistics
@@ -234,6 +241,7 @@ def main() raises:
             table.refresh()
         print("wrote db." + tuned[ti], String(total) + " rows")
     write_delete_tables(catalog, schema)
+    write_upsert_tables(catalog, schema)
     write_expire_tables(catalog, schema, warehouse)
     write_nested_tables(catalog, warehouse)
     write_list_tables(catalog, warehouse)
@@ -366,6 +374,118 @@ def write_delete_tables(catalog: FilesystemCatalog, schema: Schema) raises:
         one.append(make_batch(schema, 100, 1))
         _ = dyn.dynamic_partition_overwrite(one)
         report(name, dyn, "dynamic overwrite of the eu partition")
+
+
+# ── row-level UPDATE and MERGE ──────────────────────────────────────────────
+def upsert_source(schema: Schema, ids: List[Int]) raises -> RecordBatch:
+    """The merge source: region `emea`, amount `id + 0.25`, `ok` false, and
+    the timestamp `make_batch` would give the id."""
+    var id_col = ColumnBuilder.of(schema, 1)
+    var region = ColumnBuilder.of(schema, 2)
+    var amount = ColumnBuilder.of(schema, 3)
+    var ts = ColumnBuilder.of(schema, 4)
+    var ok = ColumnBuilder.of(schema, 5)
+    for k in range(len(ids)):
+        var i = ids[k]
+        id_col.add(Datum.long_(Int64(i)))
+        region.add(Datum.string_(String("emea")))
+        amount.add(Datum.double_(Float64(i) + 0.25))
+        ts.add(
+            Datum.integral(
+                ts.kind,
+                (DAY_2024_01_01 + Int64(i % 3)) * MICROS_PER_DAY
+                + Int64(i) * 1000,
+            )
+        )
+        ok.add(Datum.bool_(False))
+    return batch_of([id_col^, region^, amount^, ts^, ok^])
+
+
+def write_upsert_tables(catalog: FilesystemCatalog, schema: Schema) raises:
+    var shapes: List[String] = [String("unpartitioned"), String("ident")]
+    var modes: List[String] = [String("copy-on-write"), String("merge-on-read")]
+    for v in [2, 3]:
+        for si in range(len(shapes)):
+            for mi in range(len(modes)):
+                var tag = (
+                    ("cow_" if mi == 0 else "mor_")
+                    + shapes[si]
+                    + "_v"
+                    + String(v)
+                )
+                var u = seeded_in(
+                    catalog, schema, "upd_" + tag, shapes[si], v, String("upd")
+                )
+                var n = u.update(
+                    String('["=","region","eu"]'),
+                    String('{"amount":99.5,"ok":true}'),
+                    modes[mi],
+                )
+                report_in(
+                    String("upd"),
+                    "upd_" + tag,
+                    u,
+                    modes[mi] + " update of " + String(n) + " rows",
+                )
+                var m = seeded_in(
+                    catalog, schema, "mrg_" + tag, shapes[si], v, String("upd")
+                )
+                var got = m.merge(
+                    upsert_source(schema, [3, 100, 7, 101]),
+                    [String("id")],
+                    modes[mi],
+                )
+                report_in(
+                    String("upd"),
+                    "mrg_" + tag,
+                    m,
+                    modes[mi]
+                    + " merge: "
+                    + String(got.updated)
+                    + " updated, "
+                    + String(got.inserted)
+                    + " inserted",
+                )
+
+
+def seeded_in(
+    catalog: FilesystemCatalog,
+    schema: Schema,
+    name: String,
+    shape: String,
+    version: Int,
+    namespace: String,
+) raises -> Table:
+    """The standard three appends, in `namespace`."""
+    var table = catalog.create_table(
+        namespace,
+        name,
+        schema,
+        spec_for(shape),
+        Dict[String, String](),
+        version,
+    )
+    for b in range(3):
+        var batches = List[RecordBatch]()
+        batches.append(make_batch(schema, b * 6, 6))
+        var tx = table.new_append()
+        tx.add_batches(batches)
+        _ = tx.commit()
+        table.refresh()
+    return table^
+
+
+def report_in(
+    namespace: String, name: String, table: Table, note: String
+) raises:
+    var rows = table.scan().to_table().num_rows()
+    print(
+        "wrote " + namespace + "." + name,
+        "v" + String(table.metadata.format_version),
+        String(rows) + " rows",
+        String(len(table.metadata.snapshots)) + " snapshots",
+        note,
+    )
 
 
 # ── snapshot expiry ─────────────────────────────────────────────────────────

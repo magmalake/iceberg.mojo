@@ -44,8 +44,9 @@ recompute them would defeat the point of carrying most of them by reference.
 **Row lineage (v3).** Added data files get the table's `next-row-id` through
 their manifest, exactly as an append does. A rewritten manifest keeps the
 `first_row_id` it was assigned, and its entries carry theirs explicitly, so no
-range moves and none overlap. Rows in a data file this commit *rewrites*
-(copy-on-write) do get new ids — see the README's gaps table.
+range moves and none overlap. Rows a copy-on-write rewrite moves keep
+theirs: the file they move to stores `_row_id` explicitly
+(`iceberg.delete.write_rows`).
 """
 
 from std.collections import Dict

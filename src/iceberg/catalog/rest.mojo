@@ -34,6 +34,7 @@ from ..delete import (
     prepare_overwrite,
 )
 from ..isolation import PlannedChange, apply_planned
+from ..row_update import plan_merge_on, plan_update_where
 from ..io import FileIO
 from ..json import json_quote, parse_json, substr
 from ..manifest import DataFile
@@ -1116,6 +1117,63 @@ struct RestCatalog(Copyable, Movable):
             retries,
             branch,
             isolation_level,
+        )
+
+    def update(
+        self,
+        namespace: String,
+        table: String,
+        filter_dsl: String,
+        assignments_json: String,
+        mode: String = String(""),
+        retries: Int = 4,
+        branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
+    ) raises -> Table:
+        """`UPDATE t SET <assignments_json> WHERE <filter_dsl>`, committed
+        through the catalog as one `overwrite` snapshot (see
+        `Table.update`). Planned once and checked at `isolation_level` (else
+        `write.update.isolation-level`, else `serializable`) against whatever
+        was committed in between. Raises when the filter matches nothing."""
+        var loaded = self.load_table(namespace, table)
+        var planned = plan_update_where(
+            loaded.io,
+            branch_state(loaded.metadata, branch),
+            filter_dsl,
+            assignments_json,
+            mode,
+            isolation_level,
+        )
+        return self._commit_planned_on(
+            loaded^, namespace, table, planned, retries, branch
+        )
+
+    def merge(
+        self,
+        namespace: String,
+        table: String,
+        batch: RecordBatch,
+        on: List[String],
+        mode: String = String(""),
+        retries: Int = 4,
+        branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
+    ) raises -> Table:
+        """Upsert `batch` on the key columns `on`, committed through the
+        catalog as one `overwrite` snapshot (see `Table.merge`). Planned once
+        and checked at `isolation_level` (else `write.merge.isolation-level`,
+        else `serializable`) against whatever was committed in between."""
+        var loaded = self.load_table(namespace, table)
+        var planned = plan_merge_on(
+            loaded.io,
+            branch_state(loaded.metadata, branch),
+            batch,
+            on,
+            mode,
+            isolation_level,
+        )
+        return self._commit_planned_on(
+            loaded^, namespace, table, planned, retries, branch
         )
 
     def append(

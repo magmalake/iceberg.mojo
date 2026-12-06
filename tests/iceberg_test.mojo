@@ -14440,3 +14440,548 @@ def test_s3_orphans_metadata_in_s3a_listing_in_s3() raises:
     assert_true(table.io.exists(current))
     assert_true(table.io.exists(written.metadata_location))
     _orph_same_state(table, before)
+
+
+# ══ row-level UPDATE and MERGE (#115) ═══════════════════════════════════════
+# The same tables as the delete tests (three appends of six rows, ids 0..17),
+# updated and merged into here and read back through the scan path. The
+# external gate — PyIceberg and DuckDB reading them — is tools/verify_written.py.
+
+from iceberg.row_update import (
+    PROP_MERGE_MODE,
+    PROP_UPDATE_MODE,
+    merge_mode_of,
+    parse_assignments,
+    plan_merge_on,
+    plan_update_where,
+    update_mode_of,
+)
+
+
+comptime UM_EU = String('["=","region","eu"]')
+
+
+def um_table(
+    scenario: String,
+    shape: String,
+    format_version: Int,
+    update_mode: String = String(""),
+    merge_mode: String = String(""),
+) raises -> Table:
+    var table = build_written_table(scenario, shape, format_version)
+    if update_mode != "":
+        table.metadata.properties[PROP_UPDATE_MODE] = update_mode
+    if merge_mode != "":
+        table.metadata.properties[PROP_MERGE_MODE] = merge_mode
+    return table^
+
+
+def um_rows(table: Table) raises -> Dict[Int64, List[String]]:
+    """Every row by id: region, amount, ok, as cells."""
+    var rows = (
+        table.scan()
+        .select(
+            [String("id"), String("region"), String("amount"), String("ok")]
+        )
+        .to_table()
+    )
+    var out = Dict[Int64, List[String]]()
+    for r in range(rows.num_rows()):
+        var id = rows.value(r, 0).i
+        assert_false(id in out, "id " + String(id) + " appears once")
+        out[id] = [rows.cell(r, 1), rows.cell(r, 2), rows.cell(r, 3)]
+    return out^
+
+
+def um_float(cell: String) raises -> Float64:
+    var doc = parse_json(cell)
+    return doc.as_float(doc.root)
+
+
+def um_lineage(table: Table) raises -> Dict[Int64, List[Int64]]:
+    """`_row_id` and `_last_updated_sequence_number` by id."""
+    var rows = (
+        table.scan()
+        .select(
+            [
+                String("id"),
+                String("_row_id"),
+                String("_last_updated_sequence_number"),
+            ]
+        )
+        .to_table()
+    )
+    var out = Dict[Int64, List[Int64]]()
+    for r in range(rows.num_rows()):
+        out[rows.value(r, 0).i] = [rows.value(r, 1).i, rows.value(r, 2).i]
+    return out^
+
+
+def test_update_and_merge_modes_and_assignments() raises:
+    var props = Dict[String, String]()
+    assert_equal(update_mode_of(props), MODE_COPY_ON_WRITE)
+    assert_equal(merge_mode_of(props), MODE_COPY_ON_WRITE)
+    props[PROP_UPDATE_MODE] = String("Merge-On-Read")
+    props[PROP_MERGE_MODE] = String("merge-on-read")
+    assert_equal(update_mode_of(props), MODE_MERGE_ON_READ)
+    assert_equal(merge_mode_of(props), MODE_MERGE_ON_READ)
+    props[PROP_MERGE_MODE] = String("whatever")
+    with assert_raises():
+        _ = merge_mode_of(props)
+
+    var schema = Schema.parse(WRITE_SCHEMA)
+    var a = parse_assignments(
+        schema, '{"amount":2.5,"ts":"2024-01-02T03:04:05","ok":null}'
+    )
+    assert_equal(len(a), 3)
+    assert_equal(a[0].value.f, 2.5)
+    assert_true(a[1].value.valid)
+    assert_false(a[2].value.valid)
+    with assert_raises(contains="required"):
+        _ = parse_assignments(schema, '{"region":null}')
+    with assert_raises(contains="no field"):
+        _ = parse_assignments(schema, '{"nope":1}')
+    with assert_raises(contains="twice"):
+        _ = parse_assignments(schema, '{"amount":1,"amount":2}')
+    with assert_raises(contains="JSON object"):
+        _ = parse_assignments(schema, "[1]")
+
+
+def um_check_update(mut table: Table, label: String) raises:
+    """`SET amount = 99.5, ok = true WHERE region = 'eu'`, then every row."""
+    var before = um_rows(table)
+    var n = table.update(UM_EU, '{"amount":99.5,"ok":true}')
+    assert_equal(n, 4, label)
+    table.refresh()
+    var after = um_rows(table)
+    assert_equal(len(after), 18, label)
+    for entry in before.items():
+        var id = entry.key
+        var got = after[id].copy()
+        if id % 5 == 0:
+            assert_equal(got[0], '"eu"', label)
+            assert_equal(
+                um_float(got[1]), 99.5, label + " amount " + String(id)
+            )
+            assert_equal(got[2], "true", label + " ok of " + String(id))
+        else:
+            for c in range(3):
+                assert_equal(
+                    got[c], entry.value[c], label + " id " + String(id)
+                )
+    var snap = table.metadata.current_snapshot()
+    assert_equal(snap.operation(), "overwrite", label)
+    assert_equal(snap.summary_int(String("total-records"), -1) >= 18, True)
+    # Nothing matches: nothing is committed.
+    var head = table.metadata.current_snapshot_id
+    assert_equal(table.update('["=","id",1000]', '{"amount":1}'), 0)
+    table.refresh()
+    assert_equal(table.metadata.current_snapshot_id, head, label)
+
+
+def test_update_in_both_modes() raises:
+    for v in [2, 3]:
+        for shape in [
+            String("unpartitioned"),
+            String("ident"),
+            String("bucket"),
+        ]:
+            for mode in [MODE_COPY_ON_WRITE, MODE_MERGE_ON_READ]:
+                var label = "update v" + String(v) + " " + shape + " " + mode
+                var table = um_table(
+                    "upd_" + String(v) + shape + String(mode[byte=0]),
+                    shape,
+                    v,
+                    update_mode=mode,
+                )
+                um_check_update(table, label)
+                var snap = table.metadata.current_snapshot()
+                if mode == MODE_COPY_ON_WRITE:
+                    assert_equal(len(delete_files_of(table)), 0, label)
+                    assert_equal(
+                        snap.summary_int(String("deleted-records"), -1) >= 4,
+                        True,
+                        label,
+                    )
+                    assert_equal(
+                        snap.summary_int(String("total-records"), -1), 18
+                    )
+                elif shape == "unpartitioned":
+                    # The eu rows are deleted where they are and appended.
+                    assert_equal(
+                        snap.summary_int(String("added-position-deletes"), -1),
+                        4,
+                        label,
+                    )
+                    assert_equal(
+                        snap.summary_int(String("added-records"), -1), 4, label
+                    )
+                    if v == 3:
+                        assert_equal(
+                            snap.summary_int(String("added-dvs"), -1), 3, label
+                        )
+
+
+def test_update_moves_rows_between_partitions() raises:
+    """Setting the partition source: the rows leave their partition."""
+    for mode in [MODE_COPY_ON_WRITE, MODE_MERGE_ON_READ]:
+        var table = um_table(
+            "upd_move" + String(mode[byte=0]), "ident", 2, update_mode=mode
+        )
+        var n = table.update('["=","id",5]', '{"region":"us"}')
+        assert_equal(n, 1)
+        table.refresh()
+        var eu = table.scan().filter(UM_EU).select([String("id")]).to_table()
+        assert_equal(eu.num_rows(), 3, mode)
+        var us = (
+            table.scan()
+            .filter('["=","region","us"]')
+            .select([String("id")])
+            .to_table()
+        )
+        assert_equal(us.num_rows(), 5, mode)
+        assert_equal(len(ids_of(table)), 18)
+
+
+def test_update_keeps_row_lineage() raises:
+    """v3: an updated row keeps its `_row_id` and gets the commit's sequence
+    number as `_last_updated_sequence_number`; a row a copy-on-write rewrite
+    carries across unchanged keeps both."""
+    for mode in [MODE_COPY_ON_WRITE, MODE_MERGE_ON_READ]:
+        var table = um_table(
+            "upd_lin" + String(mode[byte=0]),
+            "unpartitioned",
+            3,
+            update_mode=mode,
+        )
+        var before = um_lineage(table)
+        _ = table.update(UM_EU, '{"amount":1.0}')
+        table.refresh()
+        var seq = table.metadata.current_snapshot().sequence_number
+        var after = um_lineage(table)
+        assert_equal(len(after), 18)
+        for entry in before.items():
+            var id = entry.key
+            assert_equal(
+                after[id][0], entry.value[0], mode + " _row_id of " + String(id)
+            )
+            if id % 5 == 0:
+                assert_equal(after[id][1], seq, mode + " updated " + String(id))
+            else:
+                assert_equal(
+                    after[id][1], entry.value[1], mode + " kept " + String(id)
+                )
+        # A second update of the same rows: still the same ids.
+        _ = table.update(UM_EU, '{"amount":2.0}')
+        table.refresh()
+        var again = um_lineage(table)
+        for entry in before.items():
+            assert_equal(again[entry.key][0], entry.value[0], mode + " twice")
+
+
+def test_copy_on_write_delete_keeps_row_lineage() raises:
+    """The rows a copy-on-write delete rewrites keep their `_row_id` and
+    `_last_updated_sequence_number` (they used to get fresh ids)."""
+    var table = delete_table("del_cow_lineage", "unpartitioned", 3)
+    var before = um_lineage(table)
+    _ = table.delete_where(UM_EU)
+    table.refresh()
+    var after = um_lineage(table)
+    assert_equal(len(after), 14)
+    for entry in after.items():
+        assert_equal(
+            entry.value[0], before[entry.key][0], "id " + String(entry.key)
+        )
+        assert_equal(
+            entry.value[1], before[entry.key][1], "id " + String(entry.key)
+        )
+
+
+def um_source(
+    schema: Schema, ids: List[Int], region: String
+) raises -> RecordBatch:
+    var id_col = ColumnBuilder.of(schema, 1)
+    var region_col = ColumnBuilder.of(schema, 2)
+    var amount = ColumnBuilder.of(schema, 3)
+    for k in range(len(ids)):
+        id_col.add(Datum.long_(Int64(ids[k])))
+        region_col.add(Datum.string_(region))
+        amount.add(Datum.double_(Float64(ids[k]) + 0.25))
+    return batch_of([id_col^, region_col^, amount^])
+
+
+def test_merge_in_both_modes() raises:
+    """Ids 3 and 7 exist and are replaced; 100 and 101 are appended. The
+    source has no `ts` or `ok`, so the replaced rows lose theirs (null), as
+    `UPDATE SET *` from a source without them does."""
+    var schema = Schema.parse(WRITE_SCHEMA)
+    for v in [2, 3]:
+        for shape in [String("unpartitioned"), String("ident")]:
+            for mode in [MODE_COPY_ON_WRITE, MODE_MERGE_ON_READ]:
+                var label = "merge v" + String(v) + " " + shape + " " + mode
+                var table = um_table(
+                    "mrg_" + String(v) + shape + String(mode[byte=0]),
+                    shape,
+                    v,
+                    merge_mode=mode,
+                )
+                var before = um_rows(table)
+                var got = table.merge(
+                    um_source(schema, [3, 100, 7, 101], "emea"), [String("id")]
+                )
+                assert_equal(got.updated, 2, label)
+                assert_equal(got.inserted, 2, label)
+                table.refresh()
+                var after = um_rows(table)
+                assert_equal(len(after), 20, label)
+                for id in [3, 7, 100, 101]:
+                    var row = after[Int64(id)].copy()
+                    assert_equal(row[0], '"emea"', label)
+                    assert_equal(um_float(row[1]), Float64(id) + 0.25, label)
+                    assert_equal(row[2], "null", label + " ok is null")
+                for entry in before.items():
+                    if entry.key == 3 or entry.key == 7:
+                        continue
+                    for c in range(3):
+                        assert_equal(after[entry.key][c], entry.value[c], label)
+                var snap = table.metadata.current_snapshot()
+                assert_equal(snap.operation(), "overwrite", label)
+                assert_equal(
+                    snap.summary_int(String("total-records"), -1) >= 20, True
+                )
+
+
+def test_merge_row_lineage_and_edge_cases() raises:
+    var schema = Schema.parse(WRITE_SCHEMA)
+    for mode in [MODE_COPY_ON_WRITE, MODE_MERGE_ON_READ]:
+        var table = um_table(
+            "mrg_lin" + String(mode[byte=0]),
+            "unpartitioned",
+            3,
+            merge_mode=mode,
+        )
+        var before = um_lineage(table)
+        _ = table.merge(um_source(schema, [4, 200], "eu"), [String("id")])
+        table.refresh()
+        var seq = table.metadata.current_snapshot().sequence_number
+        var after = um_lineage(table)
+        assert_equal(
+            after[4][0], before[4][0], mode + ": a replaced row keeps its id"
+        )
+        assert_equal(after[4][1], seq, mode)
+        assert_true(after[200][0] >= 18, mode + ": an insert gets a fresh id")
+        assert_equal(after[200][1], seq, mode)
+        for entry in before.items():
+            if entry.key != 4:
+                assert_equal(after[entry.key][0], entry.value[0], mode)
+                assert_equal(after[entry.key][1], entry.value[1], mode)
+        var seen = Dict[Int64, Bool]()
+        for entry in after.items():
+            assert_false(entry.value[0] in seen, mode + ": row ids are unique")
+            seen[entry.value[0]] = True
+
+    # Two source rows with one key are refused; nothing is committed.
+    var table = um_table("mrg_dup", "unpartitioned", 2)
+    var head = table.metadata.current_snapshot_id
+    with assert_raises(contains="two rows with one key"):
+        _ = table.merge(um_source(schema, [1, 1], "eu"), [String("id")])
+    with assert_raises(contains="no field"):
+        _ = table.merge(um_source(schema, [1], "eu"), [String("nope")])
+    table.refresh()
+    assert_equal(table.metadata.current_snapshot_id, head)
+
+    # A two-column key: (id, region) matches id 5 (eu) but not id 6 (eu is
+    # not its region), which is appended beside the old one.
+    var got = table.merge(
+        um_source(schema, [5, 6], "eu"), [String("id"), String("region")]
+    )
+    assert_equal(got.updated, 1)
+    assert_equal(got.inserted, 1)
+    table.refresh()
+    assert_equal(len(ids_of(table)), 19)
+
+    # Nothing matches: every row is an insert, in one overwrite snapshot.
+    got = table.merge(um_source(schema, [500, 501], "us"), [String("id")])
+    assert_equal(got.updated, 0)
+    assert_equal(got.inserted, 2)
+    table.refresh()
+    assert_equal(len(ids_of(table)), 21)
+    assert_equal(table.metadata.current_snapshot().operation(), "overwrite")
+
+
+def test_update_and_merge_through_the_sql_catalog() raises:
+    """The catalogs' own `update` and `merge`, on sqlite."""
+    var w = iso_setup(ISO_SQL, "um_sql", 3, True)
+    var c = w._sql()
+    _ = c.update(w.ns, w.name, ISO_A_DELETE, '{"id":1000}')
+    var ids = iso_ids_of(w.load())
+    assert_true(iso_has_id(ids, 1000) and not iso_has_id(ids, 0))
+    _ = c.merge(
+        w.ns, w.name, iso_region_rows("eu", [1000, 2000]), [String("id")]
+    )
+    ids = iso_ids_of(w.load())
+    assert_equal(len(ids), 21)
+    assert_true(iso_has_id(ids, 2000))
+    with assert_raises(contains="matches no live row"):
+        _ = c.update(w.ns, w.name, '["=","id",-1]', '{"id":1}')
+
+
+# ── isolation ───────────────────────────────────────────────────────────────
+def um_iso_case(
+    kind: String,
+    format_version: Int,
+    partitioned: Bool,
+    mode: String,
+    level: String,
+    action: String,
+    should_fail: Bool,
+    merge: Bool,
+) raises:
+    """A plans an UPDATE of row 0 (`SET id = 1000 WHERE region = 'eu' and id
+    < 3`) or a MERGE of eu rows 0 and 500 on `id`; B does `action`."""
+    var name = (
+        ("m" if merge else "u")
+        + String(format_version)
+        + ("p" if partitioned else "u")
+        + ("m" if mode == MODE_MERGE_ON_READ else "c")
+        + String(level[byte=0])
+        + "_"
+        + iso_action_code(action)
+    )
+    var w = iso_setup(kind, name, format_version, partitioned)
+    var a = w.load()
+    var planned: PlannedChange
+    if merge:
+        planned = plan_merge_on(
+            a.io,
+            a.metadata,
+            iso_region_rows("eu", [0, 500]),
+            [String("id")],
+            mode,
+            level,
+        )
+    else:
+        planned = plan_update_where(
+            a.io, a.metadata, ISO_A_DELETE, '{"id":1000}', mode, level
+        )
+    if action == "append eu row 500":
+        w.append(iso_region_rows("eu", [500]))
+    else:
+        iso_act(w, action, partitioned)
+    var b_head = w.load().metadata.current_snapshot_id
+    var label = iso_describe(
+        kind,
+        format_version,
+        partitioned,
+        ("merge " if merge else "update ") + mode,
+        level,
+        action,
+    )
+    var after = iso_expect(w, a, planned, b_head, should_fail, label)
+    if not should_fail:
+        var ids = iso_ids_of(after)
+        assert_false(iso_has_id(ids, 0) and not merge, label + ": row 0 moved")
+        assert_true(iso_has_id(ids, 500 if merge else 1000), label)
+
+
+def um_iso_every(
+    level: String,
+    action: String,
+    cow: Bool,
+    mor_v2: Bool,
+    mor_v3: Bool,
+    merge: Bool,
+    partitioned_only: Bool = False,
+) raises:
+    for kind in iso_catalogs():
+        for v in [2, 3]:
+            for part in [True, False]:
+                if partitioned_only and not part:
+                    continue
+                um_iso_case(
+                    kind, v, part, MODE_COPY_ON_WRITE, level, action, cow, merge
+                )
+                um_iso_case(
+                    kind,
+                    v,
+                    part,
+                    MODE_MERGE_ON_READ,
+                    level,
+                    action,
+                    mor_v2 if v == 2 else mor_v3,
+                    merge,
+                )
+
+
+def test_update_isolation() raises:
+    """UPDATE: the delete's checks, plus — merge-on-read —
+    `validateDeletedFiles` and `validateNoConflictingDeleteFiles`, which
+    Spark's `SparkPositionDeltaWrite` sets for UPDATE and MERGE only.
+
+    A matching append is refused at serializable and lands at snapshot. A
+    position delete file (v2) for the file A writes deletes against is now
+    refused too; so is a `delete` snapshot that removed that file whole. A
+    delete in another partition lands; with no partitions it can apply to
+    rows the filter matches, and merge-on-read refuses it."""
+    var s = ISOLATION_SERIALIZABLE
+    var n = ISOLATION_SNAPSHOT
+    um_iso_every(s, ISO_B_APPEND_MATCH, ISO_FAIL, ISO_FAIL, ISO_FAIL, False)
+    um_iso_every(n, ISO_B_APPEND_MATCH, ISO_PASS, ISO_PASS, ISO_PASS, False)
+    um_iso_every(n, ISO_B_MOR_SAME_FILE, ISO_FAIL, ISO_FAIL, ISO_FAIL, False)
+    um_iso_every(n, ISO_B_DROP_FILE, ISO_FAIL, ISO_FAIL, ISO_FAIL, False)
+    um_iso_every(
+        n, ISO_B_MOR_ELSEWHERE, ISO_PASS, ISO_PASS, ISO_PASS, False, True
+    )
+    for kind in iso_catalogs():
+        for v in [2, 3]:
+            um_iso_case(
+                kind,
+                v,
+                False,
+                MODE_MERGE_ON_READ,
+                n,
+                ISO_B_MOR_ELSEWHERE,
+                ISO_FAIL,
+                False,
+            )
+
+
+def test_merge_isolation() raises:
+    """MERGE's conflict-detection filter is its source keys (`id in (0,
+    500)`): B appending an eu row 500 can match a source key, so a
+    serializable merge is refused and a snapshot one lands; B appending eu
+    rows 1 and 2 is ruled out by its `id` bounds. A deletion vector or
+    delete file for the file holding row 0 is refused whatever the level."""
+    var s = ISOLATION_SERIALIZABLE
+    var n = ISOLATION_SNAPSHOT
+    var collide = String("append eu row 500")
+    um_iso_every(s, collide, ISO_FAIL, ISO_FAIL, ISO_FAIL, True)
+    um_iso_every(n, collide, ISO_PASS, ISO_PASS, ISO_PASS, True)
+    um_iso_every(s, ISO_B_APPEND_MATCH, ISO_PASS, ISO_PASS, ISO_PASS, True)
+    um_iso_every(n, ISO_B_MOR_SAME_FILE, ISO_FAIL, ISO_FAIL, ISO_FAIL, True)
+
+
+def test_update_and_merge_use_their_level_properties() raises:
+    """`write.update.isolation-level` and `write.merge.isolation-level`
+    pick the level when no `isolation_level` is given; the delete's
+    property does not."""
+    var props = Dict[String, String]()
+    props[PROP_UPDATE_ISOLATION] = ISOLATION_SNAPSHOT
+    props[PROP_DELETE_ISOLATION] = ISOLATION_SERIALIZABLE
+    var w = iso_setup(ISO_FS, "um_props", 3, True, props^)
+    var a = w.load()
+    var u = plan_update_where(a.io, a.metadata, ISO_A_DELETE, '{"id":1000}')
+    assert_equal(u.check.level, ISOLATION_SNAPSHOT)
+    var m = plan_merge_on(
+        a.io, a.metadata, iso_region_rows("eu", [0]), [String("id")]
+    )
+    assert_equal(m.check.level, ISOLATION_SERIALIZABLE)
+    a.metadata.properties[PROP_MERGE_ISOLATION] = ISOLATION_SNAPSHOT
+    var m2 = plan_merge_on(
+        a.io, a.metadata, iso_region_rows("eu", [0]), [String("id")]
+    )
+    assert_equal(m2.check.level, ISOLATION_SNAPSHOT)
+    # And the stale table's own `update` lands past a matching append.
+    var stale = w.load()
+    iso_act(w, ISO_B_APPEND_MATCH, True)
+    assert_equal(stale.update(ISO_A_DELETE, '{"id":1000}'), 1)

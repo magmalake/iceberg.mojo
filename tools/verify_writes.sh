@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# Write fifty-three tables with this library — ten appended to, twenty-two
-# deleted from or overwritten, four with structs, lists and maps in them,
+# Write sixty-nine tables with this library — ten appended to, twenty-two
+# deleted from or overwritten, sixteen updated or merged into, four with
+# structs, lists and maps in them,
 # five whose snapshots it expired (and whose old metadata files it deleted),
 # eight whose partition spec it changed between appends, two with lists of
 # primitives built by ColumnBuilder, and two with branches and tags it made,

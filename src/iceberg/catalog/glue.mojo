@@ -53,6 +53,7 @@ from ..delete import (
     prepare_overwrite,
 )
 from ..isolation import PlannedChange, apply_planned
+from ..row_update import plan_merge_on, plan_update_where
 from ..io import FileIO, dirname, join_path
 from ..json import Json, json_quote, parse_json, substr
 from ..manifest import DataFile
@@ -1301,6 +1302,52 @@ struct GlueCatalog(Movable):
             retries,
             isolation_level,
         )
+
+    def update(
+        mut self,
+        namespace: String,
+        name: String,
+        filter_dsl: String,
+        assignments_json: String,
+        mode: String = String(""),
+        retries: Int = 4,
+        isolation_level: String = String(""),
+    ) raises -> Table:
+        """`UPDATE t SET <assignments_json> WHERE <filter_dsl>`, committed
+        through the catalog as one `overwrite` snapshot (see
+        `Table.update`). Planned once and checked at `isolation_level` (else
+        `write.update.isolation-level`, else `serializable`) against whatever
+        was committed in between. Raises when the filter matches nothing."""
+        var loaded = self.load_table(namespace, name)
+        var planned = plan_update_where(
+            loaded.io,
+            loaded.metadata,
+            filter_dsl,
+            assignments_json,
+            mode,
+            isolation_level,
+        )
+        return self.commit_planned(namespace, name, planned, retries)
+
+    def merge(
+        mut self,
+        namespace: String,
+        name: String,
+        batch: RecordBatch,
+        on: List[String],
+        mode: String = String(""),
+        retries: Int = 4,
+        isolation_level: String = String(""),
+    ) raises -> Table:
+        """Upsert `batch` on the key columns `on`, committed through the
+        catalog as one `overwrite` snapshot (see `Table.merge`). Planned once
+        and checked at `isolation_level` (else `write.merge.isolation-level`,
+        else `serializable`) against whatever was committed in between."""
+        var loaded = self.load_table(namespace, name)
+        var planned = plan_merge_on(
+            loaded.io, loaded.metadata, batch, on, mode, isolation_level
+        )
+        return self.commit_planned(namespace, name, planned, retries)
 
     def dynamic_partition_overwrite(
         mut self,

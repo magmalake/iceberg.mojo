@@ -20,10 +20,12 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 - Partition spec evolution: `UpdateSpec` adds, removes and renames partition fields, committed through the filesystem, REST and SQL catalogs (#116).
 - `GlueCatalog` for the AWS Glue Data Catalog, and SigV4 signing for `RestCatalog` (`rest.sigv4-enabled`), tested against local mocks, not AWS (#122).
 - `remove_orphan_files` and `iceberg-mojo remove-orphan-files`: delete files under the table location that no retained snapshot or metadata file references, older than three days, as a dry run unless asked (#91).
+- Row-level `update(filter, assignments)` and `merge(batch, on)` (upsert), copy-on-write or merge-on-read, isolation-checked, through every catalog (#115).
 - `list<primitive>` columns through `ColumnBuilder` and `batch_of` (`add_strings`, `add_ints`, `add_floats`, `add_bools`, `add_datums`), the readers `list_at`, `strings_at`, `ints_at`, `floats_at`, `bools_at` (#84).
 
 ### Changed
 
+- A v3 copy-on-write rewrite keeps each moved row's `_row_id` and `_last_updated_sequence_number` instead of assigning fresh ones (#115).
 - `delete_where` is planned once and checked against concurrent commits at `write.delete.isolation-level` (default `serializable`, so a concurrent append that can match the filter now refuses it); `overwrite` and `dynamic_partition_overwrite` too when given an `isolation_level` (#119).
 
 ### Fixed
