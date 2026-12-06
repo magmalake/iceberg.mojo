@@ -42,8 +42,9 @@ lists (`iceberg.commit` drops a manifest whose files are all removed, where
 Java keeps it with `DELETED` entries). A start that is no longer an ancestor of the head is a failure, as is a
 history that ends before reaching it. Appends are never validated.
 
-The levels come from `write.delete.isolation-level`; `write.update.*` and
-`write.merge.*` are parsed for the operations that will use them.
+The levels come from `write.delete.isolation-level`, and for `update` and
+`merge` (`iceberg.row_update`) from `write.update.isolation-level` and
+`write.merge.isolation-level`.
 """
 
 from std.collections import Dict
@@ -84,9 +85,9 @@ from .values import Datum, compare
 
 comptime PROP_DELETE_ISOLATION = String("write.delete.isolation-level")
 comptime PROP_UPDATE_ISOLATION = String("write.update.isolation-level")
-"""Reserved for an UPDATE operation; parsed, not used yet."""
+"""The level an UPDATE (`iceberg.row_update.plan_update`) is checked at."""
 comptime PROP_MERGE_ISOLATION = String("write.merge.isolation-level")
-"""Reserved for a MERGE operation; parsed, not used yet."""
+"""The level a MERGE (`iceberg.row_update.plan_merge`) is checked at."""
 comptime ISOLATION_SERIALIZABLE = String("serializable")
 comptime ISOLATION_SNAPSHOT = String("snapshot")
 
@@ -135,12 +136,12 @@ def delete_isolation_level(properties: Dict[String, String]) raises -> String:
 
 
 def update_isolation_level(properties: Dict[String, String]) raises -> String:
-    """`write.update.isolation-level`. No operation uses it yet."""
+    """`write.update.isolation-level`, `serializable` when unset."""
     return isolation_level_of(properties, PROP_UPDATE_ISOLATION)
 
 
 def merge_isolation_level(properties: Dict[String, String]) raises -> String:
-    """`write.merge.isolation-level`. No operation uses it yet."""
+    """`write.merge.isolation-level`, `serializable` when unset."""
     return isolation_level_of(properties, PROP_MERGE_ISOLATION)
 
 

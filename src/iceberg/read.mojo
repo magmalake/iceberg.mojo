@@ -207,6 +207,12 @@ comptime META_PARTITION = String("_partition")
 comptime META_ROW_ID = String("_row_id")
 comptime META_LAST_UPDATED = String("_last_updated_sequence_number")
 
+comptime ROW_ID_FIELD_ID = 2147483540
+"""The reserved field id of `_row_id` when a data file stores it (v3 row
+lineage): a row an UPDATE or a copy-on-write rewrite moved keeps its id."""
+comptime LAST_UPDATED_FIELD_ID = 2147483539
+"""The reserved field id of a stored `_last_updated_sequence_number`."""
+
 comptime NAME_MAPPING_PROPERTY = String("schema.name-mapping.default")
 
 
@@ -2083,7 +2089,9 @@ struct OpenDataFile(Movable):
                     for c in range(len(read_ids), len(plans)):
                         ref p = plans[c]
                         var a: ArrayData
-                        if p.source == SRC_POS:
+                        if p.batch_index >= 0:
+                            a = _lineage_column(pending.pop(), p, keep, base)
+                        elif p.source == SRC_POS:
                             a = int64_array(p.name, positions)
                         elif p.source == SRC_ROW_ID:
                             var ids = List[Int64](capacity=len(positions))
@@ -2394,6 +2402,18 @@ def open_data_file(
             plan.constant = Datum.long_(data_sequence_number)
         else:
             raise Error("iceberg: unknown metadata column '" + name + "'")
+        # A file a rewrite or an UPDATE wrote stores the two lineage columns
+        # under their reserved ids; a stored value wins, and a null in it
+        # falls back to the inherited one above (see `_lineage_column`).
+        var stored = -1
+        if name == META_ROW_ID:
+            stored = reader.schema.field_by_id(Int32(ROW_ID_FIELD_ID))
+        elif name == META_LAST_UPDATED:
+            stored = reader.schema.field_by_id(Int32(LAST_UPDATED_FIELD_ID))
+        if stored >= 0:
+            plan.batch_index = n_file_columns
+            n_file_columns += 1
+            file_fields.append(stored)
         plans.append(plan^)
 
     reader.select_fields(file_fields)
@@ -2582,6 +2602,47 @@ def empty_scan_result(
             kind = P_INT
         cols.append(ScanColumn.empty(name, -1, kind, 0, 0, 0))
     return ScanResult(cols^)
+
+
+def _lineage_column(
+    stored: ColumnTree, p: _ColumnPlan, keep: List[Bool], base: Int64
+) raises -> ArrayData:
+    """A row-lineage column the file stores, for the rows `keep` selects.
+
+    A null falls back to the inherited value, as the spec says a reader must:
+    `first_row_id + _pos` for `_row_id`, the file's data sequence number for
+    `_last_updated_sequence_number`.
+    """
+    ref raw = stored.arena.nodes[stored.root]
+    var values = List[Int64]()
+    var valid = List[Bool]()
+    for r in range(len(keep)):
+        if not keep[r]:
+            continue
+        var ok = (
+            len(raw.validity) == 0
+            or ((raw.validity[r >> 3] >> UInt8(r & 7)) & 1) == 1
+        )
+        if ok:
+            values.append(int_at(raw, r))
+            valid.append(True)
+        elif p.constant.valid:
+            if p.source == SRC_ROW_ID:
+                values.append(p.constant.i + base + Int64(r))
+            else:
+                values.append(p.constant.i)
+            valid.append(True)
+        else:
+            values.append(0)
+            valid.append(False)
+    var a = int64_array(p.name, values)
+    var nulls = 0
+    for k in range(len(valid)):
+        if not valid[k]:
+            nulls += 1
+            a.validity[k >> 3] &= ~(UInt8(1) << UInt8(k & 7))
+    a.null_count = nulls
+    return a^
 
 
 def _wants_positions(meta_columns: List[String]) -> Bool:

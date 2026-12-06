@@ -46,6 +46,8 @@ _ = tx.commit()                     # manifest, manifest list, snapshot, commit
 _ = table.delete_where('["<","id",100]')          # copy-on-write by default
 _ = table.overwrite([batch], '["=","region","eu"]')
 _ = table.dynamic_partition_overwrite([batch])    # only the partitions it hits
+_ = table.update('["=","region","eu"]', '{"amount":0}')  # UPDATE ... SET ... WHERE
+_ = table.merge(batch, ["id"])                    # upsert on the key columns
 _ = table.expire_snapshots(keep_last=5)           # and the files nobody needs
 ```
 
@@ -75,6 +77,8 @@ operation needs it any more**.
 | `delete_by_equality` (v2) | an **equality delete file** and its `equality_ids` | **DuckDB** (PyIceberg refuses to plan them) |
 | `overwrite(batches, filter?)` | copy-on-write delete + append, one snapshot | PyIceberg, DuckDB |
 | `dynamic_partition_overwrite` | replaces exactly the partitions the rows land in | PyIceberg, DuckDB |
+| `update(filter, assignments)` — both modes | matched rows rewritten with new values, or deleted in place and appended | PyIceberg, DuckDB, pyarrow (`_row_id`) |
+| `merge(batch, on)` — both modes | upsert: matched rows replaced, the rest appended | PyIceberg, DuckDB, pyarrow (`_row_id`) |
 | `expire_snapshots` | prunes snapshots, then unreachable files | itself, file by file |
 | `remove_orphan_files` | deletes old files nothing in the metadata references; dry run by default | itself, PyIceberg, DuckDB |
 | nested columns, read and written | struct / list / map, sub-field projection, nested predicates, `identity(addr.city)` | PyIceberg, DuckDB, pyarrow over the C Data Interface |
@@ -451,8 +455,8 @@ An append is never checked and never refused. A merge-on-read delete is not
 refused when the file it writes deletes against was removed whole by a
 `delete` snapshot, nor (v2) when that file got another position delete file:
 Java skips both for a DELETE, as either way both deletes apply. The level is `write.delete.isolation-level` (`serializable` or
-`snapshot`; `write.update.isolation-level` and `write.merge.isolation-level`
-are parsed for operations that don't exist yet), overridden per call by
+`snapshot`; `update` and `merge` read `write.update.isolation-level` and
+`write.merge.isolation-level`, see below), overridden per call by
 `isolation_level=`. `overwrite` and `dynamic_partition_overwrite` are checked
 only when they are given an `isolation_level`, as Spark's `isolation-level`
 write option: then `serializable` refuses a data file added in between that
@@ -506,6 +510,48 @@ Parquet at all.
 `overwrite` snapshot; with no filter it replaces the table.
 `dynamic_partition_overwrite(batches)` derives the filter from where the new
 rows land and replaces exactly those partitions, examining no row.
+
+### Update and merge
+
+```mojo
+var n = table.update('["<","id",100]', '{"region":"eu","amount":null}')
+var r = table.merge(batch, ["id"])   # r.updated, r.inserted
+```
+
+`update(filter, assignments)` is `UPDATE t SET ... WHERE filter`: the
+assignments are a JSON object of top-level primitive column to new value, in
+the JSON form the filter DSL's literals take (ISO text for dates and
+timestamps, a string for a decimal, hex for binary, `null`). `merge(batch,
+on)` is the upsert case of `MERGE INTO t USING batch ON t.k = s.k WHEN MATCHED
+THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *`: a table row whose `on`
+columns equal a source row's is replaced by it (columns the batch lacks
+become null, or their default), a source row that matches nothing is
+appended. A key with a null in it matches nothing, two table rows with one
+key are both replaced, and a source with two rows for one key is refused.
+`WHEN MATCHED THEN DELETE` and per-clause conditions are not implemented.
+
+Both write one `overwrite` snapshot, in the mode `write.update.mode` /
+`write.merge.mode` picks (copy-on-write when unset, as in Java):
+copy-on-write rewrites each file holding a matched row (unchanged rows, then
+changed ones) and marks it `DELETED`; merge-on-read deletes the matched rows
+in place — a deletion vector on v3, a position delete file on v2, as a
+merge-on-read delete does — and appends their new versions. On v3 a changed
+row keeps its `_row_id`, stored in the new file under the reserved field id
+2147483540, and its `_last_updated_sequence_number` is left null there so a
+reader dates it by the commit that wrote it; a row carried across a rewrite
+unchanged stores both.
+
+They are planned once and checked like a delete at
+`write.update.isolation-level` / `write.merge.isolation-level` (or
+`isolation_level=`), with what Spark adds for UPDATE and MERGE in
+merge-on-read mode: a `delete` snapshot that removed a file the change
+writes deletes against is a conflict, and so is any new delete file that
+can apply to rows the filter matches (on v2 as well as v3). A merge's
+conflict-detection filter is its source keys (`id in (...)`), so a
+concurrent append is refused at `serializable` only when it can hold one of
+those keys. The REST, SQL and Glue catalogs have `update` and `merge` too;
+`plan_update` / `plan_merge` and `commit_planned` split planning from
+committing as for a delete.
 
 `expire_snapshots(older_than_ms, keep_last, dry_run)` drops old snapshots and
 then the files nothing points at; `expire_by_properties()` does the same by
@@ -1152,7 +1198,8 @@ one from the conda `postgresql` package; no Docker).
 | Not here | Why |
 |---|---|
 | Compaction / `rewrite_manifests` / `rewrite_data_files` | The machinery is here — `iceberg.commit` writes a snapshot that adds and removes files — but no operation drives it, and nothing measures whether the result is any faster. |
-| Row lineage across a **copy-on-write** rewrite | A v3 rewrite should carry each row's `_row_id` into the new file; this one assigns fresh ids to rewritten rows. Merge-on-read, which is where v3 wants a delete to go, moves nothing and preserves them exactly. |
+| Row lineage for the rows `overwrite` *adds* | A v3 copy-on-write rewrite (a delete, an overwrite's filtered part, an update or a merge) now stores each moved row's `_row_id` and `_last_updated_sequence_number` in the new file, and an updated or merged row keeps its `_row_id`. The new rows an `overwrite` or `dynamic_partition_overwrite` adds are new rows and get fresh ids, as Java gives them. |
+| `MERGE ... WHEN MATCHED THEN DELETE`, conditional clauses, SQL | `merge` is the upsert case only; the filter DSL and a JSON object of assignments stand in for SQL. |
 | Removing a position delete *file* when a vector absorbs it | One position delete file can serve several data files, so dropping it would resurrect rows in the others. The superseded *vectors* are removed; a leftover position delete file is inert, because a reader that finds a vector ignores them. |
 | Equality deletes on a partitioned table, or on v3 | One unpartitioned equality delete file applies everywhere; pairing one with a partition tuple needs a caller who knows the data. v3 replaced them with deletion vectors and v4 deprecates writing them. |
 | Dynamic partition overwrite across partition specs | `UpdateSpec` changes a table's spec, and appends, deletes and overwrites work across specs; a dynamic partition overwrite is refused while live files use a spec other than the default, because their partitions cannot be compared with the new rows'. |

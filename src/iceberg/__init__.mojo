@@ -19,8 +19,8 @@ layout or a live REST catalog.
 
 Writes v2 and v3: `create_table`, `append`, `delete_where` (copy-on-write, or
 merge-on-read with deletion vectors on v3 and position delete files on v2),
-`delete_by_equality`, `overwrite`, `dynamic_partition_overwrite` and
-`expire_snapshots`, each committed optimistically against a filesystem layout
+`delete_by_equality`, `overwrite`, `dynamic_partition_overwrite`,
+`update` and `merge` (both modes), and `expire_snapshots`, each committed optimistically against a filesystem layout
 or a REST catalog — and schema changes (`UpdateSchema`: add, rename, make
 optional, widen, delete, move, set defaults), partition spec changes
 (`UpdateSpec`: add, remove, rename) and branch and tag changes
@@ -217,6 +217,23 @@ from iceberg.read import (
     is_metadata_column,
     read_data_file,
     read_data_file_table,
+)
+from iceberg.row_update import (
+    PROP_MERGE_MODE,
+    PROP_UPDATE_MODE,
+    Assignment,
+    MergeMatches,
+    MergeResult,
+    merge_mode_of,
+    parse_assignments,
+    plan_merge,
+    plan_merge_matches,
+    plan_merge_on,
+    plan_update,
+    plan_update_where,
+    prepare_merge,
+    prepare_update,
+    update_mode_of,
 )
 from iceberg.scan import FileScanTask, TableScan
 from iceberg.schema import Schema

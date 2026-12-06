@@ -38,6 +38,13 @@ from ..delete import (
     prepare_overwrite,
 )
 from ..isolation import PlannedChange, apply_planned
+from ..row_update import (
+    MergeResult,
+    parse_assignments,
+    plan_merge,
+    plan_merge_matches,
+    plan_update,
+)
 from ..maintain import (
     ExpirePolicy,
     ExpireResult,
@@ -635,6 +642,72 @@ struct Table(Copyable, Movable):
             branch,
         )
         return rows
+
+    def update(
+        mut self,
+        filter_dsl: String,
+        assignments_json: String,
+        mode: String = String(""),
+        branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
+    ) raises -> Int64:
+        """`UPDATE t SET <assignments_json> WHERE <filter_dsl>`. Returns the
+        rows changed.
+
+        `assignments_json` maps top-level column names to new values,
+        `'{"region":"eu","amount":null}'`, in the JSON form the filter DSL's
+        literals take. The strategy comes from `write.update.mode` unless
+        `mode` overrides it, and the isolation level from
+        `write.update.isolation-level` unless `isolation_level` does; both
+        work as for `delete_where`. One `overwrite` snapshot; nothing is
+        committed when no row matches."""
+        var state = branch_state(self.metadata, branch)
+        _ = parse_assignments(state.schema(), assignments_json)
+        var scan = TableScan(state.copy(), self.io.copy())
+        var plans = plan_row_deletes(scan, filter_dsl, ScanOptions())
+        var rows = deleted_row_count(plans)
+        if rows == 0:
+            return 0
+        self.commit_planned(
+            plan_update(
+                self.io,
+                state,
+                plans,
+                filter_dsl,
+                assignments_json,
+                mode,
+                isolation_level,
+            ),
+            branch,
+        )
+        return rows
+
+    def merge(
+        mut self,
+        batch: RecordBatch,
+        on: List[String],
+        mode: String = String(""),
+        branch: String = MAIN_BRANCH,
+        isolation_level: String = String(""),
+    ) raises -> MergeResult:
+        """Upsert `batch` on the key columns `on`: every table row whose keys
+        equal a source row's is replaced by it, and every source row that
+        matches none is appended — `MERGE INTO t USING batch ON <keys> WHEN
+        MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *`.
+
+        The strategy comes from `write.merge.mode` unless `mode` overrides
+        it, and the isolation level from `write.merge.isolation-level`
+        unless `isolation_level` does. One `overwrite` snapshot."""
+        var state = branch_state(self.metadata, branch)
+        var scan = TableScan(state.copy(), self.io.copy())
+        var matches = plan_merge_matches(scan, batch, on, ScanOptions())
+        if batch.num_rows == 0:
+            return MergeResult(0, 0)
+        self.commit_planned(
+            plan_merge(self.io, state, batch, matches, mode, isolation_level),
+            branch,
+        )
+        return MergeResult(matches.updated(), matches.inserted())
 
     def delete_by_equality(
         mut self, rows: RecordBatch, equality_ids: List[Int]

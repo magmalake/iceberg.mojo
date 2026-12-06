@@ -32,6 +32,13 @@ rows, with and without a filter; PyIceberg plans the same files we planned
 for each filter; and every data file's partition tuple is what PyIceberg's
 transforms of its spec give for each of the file's rows.
 
+The `upd` namespace holds sixteen tables this library changed with one
+row-level UPDATE or MERGE (copy-on-write and merge-on-read, unpartitioned and
+`identity(region)`, v2 and v3). PyIceberg and DuckDB read every row, cell for
+cell; the snapshot is an `overwrite` whose totals agree with its manifests;
+and on v3 every changed row's file stores the `_row_id` its append gave it,
+read here with pyarrow (neither reader exposes `_row_id`).
+
 The `refs` namespace holds tables with branches and tags we made, wrote to
 and expired. PyIceberg reads every ref (`refs()`: names, types, snapshot ids,
 retention) and each ref's rows, and the retention settings must be what
@@ -200,6 +207,165 @@ def delete_cases():
             "delete_files": 0,
         }
     return cases
+
+
+# The `upd` namespace: one row-level UPDATE or MERGE per table, by this
+# library, in both modes. The rows each leaves, and which ids it changed.
+UPSERT_IDS = [3, 100, 7, 101]
+
+
+def upsert_row(i):
+    """A merge source row: region emea, amount id + 0.25, ok false."""
+    return ("emea", i + 0.25, (DAY_2024_01_01 + i % 3) * MICROS_PER_DAY + i * 1000,
+            False)
+
+
+def upsert_cases():
+    cases = {}
+    for version in (2, 3):
+        for shape in ("unpartitioned", "ident"):
+            for mode, tag in (("copy-on-write", "cow"), ("merge-on-read", "mor")):
+                suffix = "%s_%s_v%d" % (tag, shape, version)
+                updated = expected_rows()
+                for i in EU:
+                    r = updated[i]
+                    updated[i] = (r[0], 99.5, r[2], True)
+                cases["upd_" + suffix] = {
+                    "rows": updated, "changed": EU, "inserted": [],
+                    "mode": mode, "version": version,
+                }
+                merged = expected_rows()
+                for i in UPSERT_IDS:
+                    merged[i] = upsert_row(i)
+                cases["mrg_" + suffix] = {
+                    "rows": merged, "changed": [3, 7], "inserted": [100, 101],
+                    "mode": mode, "version": version,
+                }
+    return cases
+
+
+def _row_ids_at(doc, snapshot_id):
+    """id -> `_row_id` in snapshot `snapshot_id` of an append-only table:
+    each live data file's `first_row_id` plus the row's position in it."""
+    import fastavro
+    import pyarrow.parquet as pq
+
+    snap = [s for s in doc["snapshots"] if s["snapshot-id"] == snapshot_id][0]
+    with open(snap["manifest-list"].replace("file://", ""), "rb") as fh:
+        manifests = list(fastavro.reader(fh))
+    out = {}
+    for mf in manifests:
+        with open(mf["manifest_path"].replace("file://", ""), "rb") as fh:
+            entries = list(fastavro.reader(fh))
+        first = mf.get("first_row_id")
+        for e in entries:
+            df = e["data_file"]
+            if e["status"] == 2 or df["content"] != 0:
+                continue
+            base = df["first_row_id"]
+            if base is None:
+                # ADDED in this manifest: ids continue from the manifest's.
+                base = first
+                first += df["record_count"]
+            ids = pq.read_table(df["file_path"].replace("file://", ""),
+                                columns=["id"]).column("id").to_pylist()
+            for pos, i in enumerate(ids):
+                out[i] = base + pos
+    return out
+
+
+def verify_upsert_table(name, table_dir, con, case):
+    """Rows cell for cell by both readers; the snapshot's operation and
+    counts against the manifests; delete files only where merge-on-read put
+    them; and, on v3, row lineage in the files the change wrote: a changed
+    row stores the `_row_id` it had before the change, which is the
+    `first_row_id` of its file plus its position, read from the parent
+    snapshot's manifests."""
+    from pyiceberg.table import StaticTable
+
+    meta = latest_metadata(table_dir)
+    doc = json.load(open(meta))
+    t = StaticTable.from_metadata("file://" + meta)
+    want = case["rows"]
+    facts = {"name": "upd." + name, "format-version": doc["format-version"],
+             "mode": case["mode"], "rows": len(want)}
+    check(doc["format-version"] == case["version"],
+          "%s: format-version %s" % (name, doc["format-version"]))
+    compare("upd.%s/pyiceberg" % name, pyiceberg_rows(t), want)
+    if con is not None:
+        compare("upd.%s/duckdb" % name, duckdb_rows(con, meta), want)
+        facts["duckdb_rows"] = len(want)
+
+    snaps = t.inspect.snapshots().to_pylist()
+    check(len(snaps) == 4, "%s: %d snapshots" % (name, len(snaps)))
+    last = sorted(snaps, key=lambda s: s["committed_at"])[-1]
+    summary = _as_dict(last["summary"])
+    check(last["operation"] == "overwrite",
+          "%s: operation %r" % (name, last["operation"]))
+    facts["summary"] = {k: summary[k] for k in sorted(summary)}
+
+    snap, manifests = _read_manifests(doc)
+    data_files = 0
+    data_records = 0
+    deletes = []
+    lineage = {}
+    for mf, mmeta, entries in manifests:
+        for e in entries:
+            if e["status"] == 2:
+                continue
+            df = e["data_file"]
+            if df["content"] != 0:
+                deletes.append(df)
+                continue
+            data_files += 1
+            data_records += df["record_count"]
+            if doc["format-version"] >= 3:
+                import pyarrow.parquet as pq
+
+                f = pq.read_table(df["file_path"].replace("file://", ""))
+                if "_row_id" in f.column_names:
+                    for i, rid in zip(f.column("id").to_pylist(),
+                                      f.column("_row_id").to_pylist()):
+                        if rid is not None:
+                            lineage.setdefault(i, set()).add(rid)
+    check(int(summary["total-records"]) == data_records,
+          "%s: total-records %s, live manifests hold %d"
+          % (name, summary["total-records"], data_records))
+    check(int(summary["total-data-files"]) == data_files,
+          "%s: total-data-files %s != %d"
+          % (name, summary["total-data-files"], data_files))
+    check(int(summary["total-delete-files"]) == len(deletes),
+          "%s: total-delete-files %s != %d"
+          % (name, summary["total-delete-files"], len(deletes)))
+    check(int(summary["total-position-deletes"])
+          == sum(d["record_count"] for d in deletes),
+          "%s: total-position-deletes" % name)
+    if case["mode"] == "copy-on-write":
+        check(not deletes, "%s: copy-on-write left delete files" % name)
+    for d in deletes:
+        check(d["content"] == 1, "%s: delete content %s" % (name, d["content"]))
+        check(d["file_format"] == ("PUFFIN" if case["version"] >= 3 else "PARQUET"),
+              "%s: delete file format %s" % (name, d["file_format"]))
+    facts["delete_files"] = len(deletes)
+
+    if doc["format-version"] >= 3:
+        before = _row_ids_at(doc, snap["parent-snapshot-id"])
+        for i in case["changed"]:
+            check(lineage.get(i) == {before[i]},
+                  "%s: changed row %d stores _row_id %r, expected %d"
+                  % (name, i, lineage.get(i), before[i]))
+        for i, rids in lineage.items():
+            if i < 18:
+                check(rids == {before[i]},
+                      "%s: id %d has _row_id %r, had %d"
+                      % (name, i, rids, before[i]))
+        for i in case["inserted"]:
+            check(i not in lineage,
+                  "%s: inserted row %d must inherit a fresh _row_id" % (name, i))
+        check(doc["next-row-id"] >= 18 + len(case["inserted"]),
+              "%s: next-row-id %s" % (name, doc["next-row-id"]))
+        facts["lineage_rows"] = len(lineage)
+    return facts
 
 
 def _micros(v):
@@ -1913,6 +2079,24 @@ def main():
             if not os.path.isdir(os.path.join(delns, name, "metadata")):
                 failures.append("del.%s was never written" % name)
                 print("FAIL del.%s: missing" % name)
+
+    upd_cases = upsert_cases()
+    updns = os.path.join(warehouse, "upd")
+    for name in sorted(upd_cases):
+        table_dir = os.path.join(updns, name)
+        try:
+            check(os.path.isdir(os.path.join(table_dir, "metadata")),
+                  "upd.%s was never written" % name)
+            report.append(
+                verify_upsert_table(name, table_dir, con, upd_cases[name])
+            )
+            print("ok   upd.%s" % name)
+        except Failure as e:
+            failures.append(str(e))
+            print("FAIL upd.%s: %s" % (name, e))
+        except Exception as e:
+            failures.append("upd.%s: %s" % (name, e))
+            print("FAIL upd.%s: %s: %s" % (name, type(e).__name__, e))
 
     expns = os.path.join(warehouse, "exp")
     if os.path.isdir(expns):
