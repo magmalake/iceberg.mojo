@@ -13776,8 +13776,9 @@ def test_glue_refs_conflict_is_retried() raises:
 # and A either lands on B's head with the files it planned or is refused with a
 # validation failure that names B's snapshot.
 #
-# There is no Java here to run the same two writers against, so each expected
-# outcome is derived from the Java rules by reading them, and every test says
+# Each expected outcome here is derived from the Java rules by reading them
+# (`test_isolation_matches_java`, at the end of the file, checks the same rules
+# against outcomes recorded from Java itself), and every test says
 # which method it follows: `MergingSnapshotProducer.validateAddedDataFiles`,
 # `validateDataFilesExist`, `validateNoNewDeletesForDataFiles`,
 # `validateDeletedDataFiles`, `validateNoNewDeleteFiles`, `validateAddedDVs`
