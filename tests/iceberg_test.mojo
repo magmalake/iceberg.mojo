@@ -122,6 +122,7 @@ from iceberg.inspect import (
 from threads import parallel_for
 from iceberg.update_schema import (
     UpdateSchema,
+    default_json_for,
     prepare_schema_update,
     schema_update_body,
 )
@@ -221,6 +222,7 @@ from iceberg.manifest import (
     encode_data_files,
 )
 from iceberg.types import (
+    NestedField,
     TypeStore,
     P_INT,
     P_LONG,
@@ -236,9 +238,12 @@ from iceberg.types import (
     P_BOOLEAN,
     P_DOUBLE,
     P_FLOAT,
+    P_TIMESTAMP_NS,
+    P_TIMESTAMPTZ_NS,
 )
 from iceberg.values import (
     Datum,
+    datum_from_json_prim,
     decimal_text,
     compare,
     decimal_from_text,
@@ -10234,6 +10239,499 @@ def test_metadata_tables_shapes() raises:
         assert_true(
             arrow_cell_json(files.arena, p, r).endswith(',"region":null}')
         )
+
+
+# ── column defaults ────────────────────────────────────────────────────────
+# The JSON texts are the spec's own examples from "JSON single-value
+# serialization" (time, timestamps and `fixed` exactly as the spec writes
+# them); the epoch numbers behind them were computed with Python's
+# `datetime`, not with this library.
+
+comptime DEFAULTS_SCHEMA = String(
+    '{"schema-id":0,"type":"struct","fields":['
+    '{"id":1,"name":"b","required":false,"type":"boolean"},'
+    '{"id":2,"name":"i","required":false,"type":"int"},'
+    '{"id":3,"name":"l","required":false,"type":"long"},'
+    '{"id":4,"name":"f","required":false,"type":"float"},'
+    '{"id":5,"name":"d","required":false,"type":"double"},'
+    '{"id":6,"name":"dec","required":false,"type":"decimal(9, 2)"},'
+    '{"id":7,"name":"day","required":false,"type":"date"},'
+    '{"id":8,"name":"t","required":false,"type":"time"},'
+    '{"id":9,"name":"ts","required":false,"type":"timestamp"},'
+    '{"id":10,"name":"tstz","required":false,"type":"timestamptz"},'
+    '{"id":11,"name":"tsn","required":false,"type":"timestamp_ns"},'
+    '{"id":12,"name":"tstzn","required":false,"type":"timestamptz_ns"},'
+    '{"id":13,"name":"s","required":false,"type":"string"},'
+    '{"id":14,"name":"u","required":false,"type":"uuid"},'
+    '{"id":15,"name":"fx","required":false,"type":"fixed[4]"},'
+    '{"id":16,"name":"bin","required":false,"type":"binary"},'
+    '{"id":17,"name":"v","required":false,"type":"variant"},'
+    '{"id":18,"name":"st","required":false,"type":{"type":"struct",'
+    '"fields":[{"id":19,"name":"x","required":false,"type":"int"}]}}]}'
+)
+
+
+def _default_form(s: Schema, id: Int, value: Datum) raises -> String:
+    var f = s.find_field(id)
+    return default_json_for(s.store, f.type, value, f.name)
+
+
+def _check_default_form(s: Schema, id: Int, value: Datum, want: String) raises:
+    """`value` is written as `want`, and `want` parses back to `value`."""
+    var f = s.find_field(id)
+    assert_equal(_default_form(s, id, value), want, f.name)
+    ref n = s.store.nodes[f.type]
+    var doc = parse_json(want)
+    var back = datum_from_json_prim(
+        n.prim, n.precision, n.scale, n.length, doc, doc.root
+    )
+    assert_equal(compare(back, value), 0, f.name + " parses back")
+    assert_equal(back.kind, n.prim, f.name + " parses as its own type")
+
+
+def test_default_json_single_value_forms() raises:
+    var s = Schema.parse(DEFAULTS_SCHEMA)
+    _check_default_form(s, 1, Datum.bool_(True), "true")
+    _check_default_form(s, 2, Datum.int_(34), "34")
+    _check_default_form(s, 3, Datum.long_(34), "34")
+    _check_default_form(s, 4, Datum.float_(1.0), "1.0")
+    _check_default_form(s, 5, Datum.double_(1.0), "1.0")
+    _check_default_form(s, 6, Datum.decimal_int(1420, 9, 2), '"14.20"')
+    _check_default_form(s, 7, Datum.integral(P_DATE, 17486), '"2017-11-16"')
+    _check_default_form(
+        s, 8, Datum.integral(P_TIME, 81068123456), '"22:31:08.123456"'
+    )
+    _check_default_form(
+        s,
+        9,
+        Datum.integral(P_TIMESTAMP, 1510871468123456),
+        '"2017-11-16T22:31:08.123456"',
+    )
+    _check_default_form(
+        s,
+        10,
+        Datum.integral(P_TIMESTAMPTZ, 1510871468123456),
+        '"2017-11-16T22:31:08.123456+00:00"',
+    )
+    _check_default_form(
+        s,
+        11,
+        Datum.integral(P_TIMESTAMP_NS, 1510871468123456789),
+        '"2017-11-16T22:31:08.123456789"',
+    )
+    _check_default_form(
+        s,
+        12,
+        Datum.integral(P_TIMESTAMPTZ_NS, 1510871468123456789),
+        '"2017-11-16T22:31:08.123456789+00:00"',
+    )
+    _check_default_form(s, 13, Datum.string_("iceberg"), '"iceberg"')
+    _check_default_form(
+        s,
+        14,
+        Datum.uuid_(uuid_bytes("f79c3e09-677c-4bbd-a479-3f349cb785e7")),
+        '"f79c3e09-677c-4bbd-a479-3f349cb785e7"',
+    )
+    _check_default_form(
+        s, 15, Datum.fixed_(hex_bytes("000102ff")), '"000102ff"'
+    )
+    _check_default_form(s, 16, Datum.binary_(hex_bytes("0000ff")), '"0000ff"')
+
+    # A float is written as itself, not as the double nearest it.
+    assert_equal(_default_form(s, 4, Datum.float_(1.1)), "1.1")
+    assert_equal(_default_form(s, 5, Datum.double_(0.1)), "0.1")
+    # Lossless conversions, as Java's `Literal.to` makes them.
+    assert_equal(_default_form(s, 3, Datum.int_(5)), "5")
+    assert_equal(_default_form(s, 2, Datum.long_(-5)), "-5")
+    assert_equal(_default_form(s, 5, Datum.float_(1.5)), "1.5")
+    assert_equal(_default_form(s, 4, Datum.double_(0.5)), "0.5")
+    assert_equal(_default_form(s, 7, Datum.int_(17486)), '"2017-11-16"')
+    assert_equal(_default_form(s, 16, Datum.fixed_(hex_bytes("ab"))), '"ab"')
+    # And the type's own JSON text, given as a string.
+    assert_equal(_default_form(s, 6, Datum.string_("14.20")), '"14.20"')
+    assert_equal(_default_form(s, 6, Datum.string_("-0.05")), '"-0.05"')
+    assert_equal(
+        _default_form(s, 7, Datum.string_("2017-11-16")), '"2017-11-16"'
+    )
+    assert_equal(
+        _default_form(s, 10, Datum.string_("2017-11-16T22:31:08.123456Z")),
+        '"2017-11-16T22:31:08.123456+00:00"',
+    )
+    assert_equal(
+        _default_form(
+            s, 14, Datum.string_("F79C3E09-677C-4BBD-A479-3F349CB785E7")
+        ),
+        '"f79c3e09-677c-4bbd-a479-3f349cb785e7"',
+    )
+    assert_equal(_default_form(s, 3, Datum.string_("34")), "34")
+    assert_equal(_default_form(s, 1, Datum.string_("false")), "false")
+    assert_equal(_default_form(s, 4, Datum.string_("1.1")), "1.1")
+
+    def refused(s: Schema, id: Int, value: Datum, contains: String) raises:
+        with assert_raises(contains=contains):
+            _ = _default_form(s, id, value)
+
+    refused(s, 2, Datum.long_(2147483648), "does not fit 'i'")
+    refused(s, 4, Datum.double_(0.1), "does not fit 'f'")
+    refused(s, 5, Datum.double_(Float64(0.0) / Float64(0.0)), "finite")
+    refused(s, 6, Datum.decimal_int(1420, 9, 3), "does not fit 'dec'")
+    refused(s, 6, Datum.decimal_int(1234567890, 10, 2), "does not fit")
+    refused(s, 6, Datum.string_("14.2"), "scale 1")
+    refused(s, 8, Datum.integral(P_TIME, 86400000000), "does not fit 't'")
+    refused(s, 9, Datum.integral(P_DATE, 1), "does not fit 'ts'")
+    refused(s, 13, Datum.long_(1), "does not fit 's'")
+    refused(s, 2, Datum.string_("1.5"), "is not a valid int")
+    refused(s, 1, Datum.string_("1"), "is not a valid boolean")
+    refused(s, 15, Datum.fixed_(hex_bytes("0001")), "does not fit 'fx'")
+    refused(s, 17, Datum.string_("x"), "must default to null")
+    refused(s, 18, Datum.int_(1), "only a primitive column")
+
+
+def _field_named(s: Schema, name: String) raises -> NestedField:
+    var af = s.find_by_name(name)
+    var owner = s.root
+    if af.parent >= 0:
+        owner = s.flat[af.parent].type
+    return s.store.nodes[owner].fields[af.child_pos].copy()
+
+
+def test_update_schema_column_defaults() raises:
+    """`add_column` with a default sets both defaults and allows a required
+    column; `set_column_default` moves the `write-default` only."""
+    var base = Schema.parse(EVOLVE_SCHEMA)
+    var u = UpdateSchema()
+    u.add_column("note", "string", default=Datum.string_("n/a"))
+    u.add_column("qty2", "long", "count", required=True, default=Datum.int_(7))
+    u.add_nested_column(
+        "addr", "zip", "int", required=True, default=Datum.int_(0)
+    )
+    u.set_column_default("note", Datum.string_("later"))
+    var s = u.apply(base, 7)[0].copy()
+    var note = _field_named(s, "note")
+    assert_false(note.required)
+    assert_true(note.has_initial_default and note.has_write_default)
+    assert_equal(note.initial_default, '"n/a"')
+    assert_equal(note.write_default, '"later"')
+    var qty = _field_named(s, "qty2")
+    assert_true(qty.required)
+    assert_equal(qty.doc, "count")
+    assert_equal(qty.initial_default, "7")
+    assert_equal(qty.write_default, "7")
+    var zip = _field_named(s, "addr.zip")
+    assert_true(zip.required)
+    assert_equal(zip.initial_default, "0")
+    assert_equal(zip.write_default, "0")
+    # What the metadata says, read back as metadata.
+    var back = Schema.parse(s.to_json())
+    assert_equal(_field_named(back, "addr.zip").initial_default, "0")
+    assert_equal(_field_named(back, "note").write_default, '"later"')
+
+    # A later change moves `write-default` and never `initial-default`.
+    var v = UpdateSchema()
+    v.set_column_default("qty2", Datum.long_(9))
+    v.set_column_default("note", Datum.none())
+    var t = v.apply(s, 9)[0].copy()
+    assert_equal(_field_named(t, "qty2").initial_default, "7")
+    assert_equal(_field_named(t, "qty2").write_default, "9")
+    assert_false(_field_named(t, "note").has_write_default)
+    assert_equal(_field_named(t, "note").initial_default, '"n/a"')
+    # A column the table was created with gets a write-default and no
+    # initial-default: nothing was written before it existed.
+    var w = UpdateSchema()
+    w.set_column_default("qty", Datum.int_(3))
+    var x = w.apply(base, 7)[0].copy()
+    assert_equal(_field_named(x, "qty").write_default, "3")
+    assert_false(_field_named(x, "qty").has_initial_default)
+
+    with assert_raises(contains="cannot add required column without a default"):
+        var r = UpdateSchema()
+        r.add_column("r", "int", required=True)
+    with assert_raises(contains="cannot add required column without a default"):
+        var r = UpdateSchema()
+        r.add_nested_column("addr", "r", "int", required=True)
+
+    def refuses(u: UpdateSchema, base: Schema, contains: String) raises:
+        with assert_raises(contains=contains):
+            _ = u.apply(base, 9)
+
+    var nested = UpdateSchema()
+    nested.add_column(
+        "st",
+        '{"type":"struct","fields":[]}',
+        default=Datum.int_(1),
+    )
+    refuses(nested, s, "only a primitive column")
+    var variant = UpdateSchema()
+    variant.add_column("vv", "variant", default=Datum.string_("x"))
+    refuses(variant, s, "must default to null")
+    var misfit = UpdateSchema()
+    misfit.add_column("m", "int", default=Datum.string_("x1"))
+    refuses(misfit, s, "default")
+    var clear = UpdateSchema()
+    clear.set_column_default("qty2", Datum.none())
+    refuses(clear, s, "cannot clear the default of required column 'qty2'")
+    var missing = UpdateSchema()
+    missing.set_column_default("nope", Datum.int_(1))
+    refuses(missing, s, "no field 'nope'")
+    var element = UpdateSchema()
+    element.set_column_default("tags.element", Datum.int_(1))
+    refuses(element, s, "no default of its own")
+    var gone = UpdateSchema()
+    gone.delete_column("note")
+    gone.set_column_default("note", Datum.string_("x"))
+    refuses(gone, s, "this update deletes it")
+    var changed = UpdateSchema()
+    changed.set_column_default("note", Datum.string_("x"))
+    changed.delete_column("note")
+    refuses(changed, s, "has updates")
+
+
+def test_column_defaults_need_format_v3() raises:
+    """Java's rule: no default before v3. A plain add still works."""
+    var catalog = fresh_catalog("defaults_v2")
+    var schema = Schema.parse(WRITE_SCHEMA)
+    _ = catalog.create_table(
+        String("db"), String("t"), schema, PartitionSpec.unpartitioned()
+    )
+    var t = catalog.load_table(String("db"), String("t"))
+    var u = UpdateSchema()
+    u.add_column("n", "long", default=Datum.long_(1))
+    with assert_raises(contains="column defaults need format version 3"):
+        _ = t.update_schema(u)
+    var w = UpdateSchema()
+    w.set_column_default("amount", Datum.double_(1.0))
+    with assert_raises(contains="this table is v2"):
+        _ = t.update_schema(w)
+    var plain = UpdateSchema()
+    plain.add_column("n", "long")
+    assert_equal(t.update_schema(plain).find_by_name("n").id, 6)
+
+
+def _metrics_of(df: DataFile, field_id: Int) raises -> ColumnMetrics:
+    for k in range(len(df.metrics)):
+        if df.metrics[k].field_id == field_id:
+            return df.metrics[k].copy()
+    raise Error("no metrics for field " + String(field_id))
+
+
+def test_column_defaults_end_to_end() raises:
+    """Rows written before a column existed read its `initial-default`; rows
+    appended without it hold its `write-default`, and the new file's
+    metrics say so. A required column the batch lacks, with no default, is
+    an error."""
+    var catalog = fresh_catalog("defaults_e2e")
+    var schema = Schema.parse(WRITE_SCHEMA)
+    _ = catalog.create_table(
+        String("db"),
+        String("t"),
+        schema,
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        3,
+    )
+    var t = catalog.load_table(String("db"), String("t"))
+    var first = List[RecordBatch]()
+    first.append(write_batch(schema, 0, 6))
+    _ = t.append(first)
+    var before = t.metadata.current_snapshot_id
+
+    var u = UpdateSchema()
+    u.add_column("note", "string", default=Datum.string_("first"))
+    u.add_column("qty", "int", required=True, default=Datum.int_(7))
+    u.add_column("extra", "long")
+    var evolved = t.update_schema(u)
+    assert_equal(evolved.find_by_name("note").id, 6)
+    assert_equal(evolved.find_by_name("qty").id, 7)
+    var v = UpdateSchema()
+    v.set_column_default("note", Datum.string_("later"))
+    v.set_column_default("qty", Datum.int_(9))
+    _ = t.update_schema(v)
+
+    var back = catalog.load_table(String("db"), String("t"))
+    var now = back.metadata.schema()
+    assert_equal(_field_named(now, "note").initial_default, '"first"')
+    assert_equal(_field_named(now, "note").write_default, '"later"')
+    assert_equal(_field_named(now, "qty").initial_default, "7")
+    assert_equal(_field_named(now, "qty").write_default, "9")
+
+    # Four rows from a batch shaped like the original schema.
+    var second = List[RecordBatch]()
+    second.append(write_batch(schema, 6, 4))
+    _ = back.append(second)
+
+    var all = (
+        back.scan()
+        .select([String("id"), String("note"), String("qty"), String("extra")])
+        .to_table()
+    )
+    assert_equal(all.num_rows(), 10)
+    for r in range(all.num_rows()):
+        var id = Int(all.value(r, 0).i)
+        assert_false(all.value(r, 3).valid, "extra has no default")
+        if id < 6:
+            assert_equal(all.value(r, 1).s, "first", "old row " + String(id))
+            assert_equal(Int(all.value(r, 2).i), 7)
+        else:
+            assert_equal(all.value(r, 1).s, "later", "new row " + String(id))
+            assert_equal(Int(all.value(r, 2).i), 9)
+    assert_equal(back.scan().filter('["=","qty",9]').to_table().num_rows(), 4)
+    assert_equal(
+        back.scan().filter('["=","note","first"]').to_table().num_rows(), 6
+    )
+    # The snapshot before the change has no such columns.
+    var then = back.scan().use_snapshot(before).to_table()
+    assert_equal(then.num_columns(), 5)
+
+    # The new file's metrics are the values written, not nulls.
+    var tasks = back.scan().plan_files()
+    var found = False
+    for k in range(len(tasks)):
+        ref df = tasks[k].data_file
+        if df.record_count != 4:
+            continue
+        found = True
+        var note = _metrics_of(df, 6)
+        assert_equal(note.value_count, 4)
+        assert_equal(note.null_value_count, 0)
+        assert_true(note.has_lower and note.has_upper)
+        assert_equal(
+            datum_from_bytes_prim(P_STRING, 0, 0, 0, note.lower_bound).s,
+            "later",
+        )
+        assert_equal(
+            datum_from_bytes_prim(P_STRING, 0, 0, 0, note.upper_bound).s,
+            "later",
+        )
+        var qty = _metrics_of(df, 7)
+        assert_equal(qty.value_count, 4)
+        assert_equal(qty.null_value_count, 0)
+        assert_equal(
+            Int(datum_from_bytes_prim(P_INT, 0, 0, 0, qty.lower_bound).i), 9
+        )
+        assert_equal(
+            Int(datum_from_bytes_prim(P_INT, 0, 0, 0, qty.upper_bound).i), 9
+        )
+        var extra = _metrics_of(df, 8)
+        assert_equal(extra.null_value_count, 4)
+        assert_false(extra.has_lower)
+    assert_true(found, "the appended file is planned")
+
+    # A required column with no write-default cannot be left out.
+    var region = ColumnBuilder.of(schema, 2)
+    region.add(Datum.string_("eu"))
+    var bad = List[RecordBatch]()
+    bad.append(batch_of([region^]))
+    with assert_raises(contains="required field 'id'"):
+        _ = back.append(bad)
+
+
+def test_column_defaults_inside_a_struct() raises:
+    """A field added to a struct with a default: old files read the
+    `initial-default`, a batch whose struct lacks it writes the
+    `write-default` — rows whose struct is null stay null."""
+    var catalog = fresh_catalog("defaults_nested")
+    var schema = Schema.parse(NESTED_WRITE_SCHEMA)
+    _ = catalog.create_table(
+        String("db"),
+        String("t"),
+        schema,
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        3,
+    )
+    var t = catalog.load_table(String("db"), String("t"))
+    var first = List[RecordBatch]()
+    first.append(nested_write_batch(schema, 0, 6))
+    _ = t.append(first)
+    var u = UpdateSchema()
+    u.add_nested_column(
+        "addr", "country", "string", required=True, default=Datum.string_("xx")
+    )
+    u.set_column_default("addr.country", Datum.string_("yy"))
+    _ = t.update_schema(u)
+    # A struct one field short, as the original schema shapes it.
+    var second = List[RecordBatch]()
+    second.append(nested_write_batch(schema, 6, 4))
+    _ = t.append(second)
+    var back = catalog.load_table(String("db"), String("t"))
+    # i % 5 == 3 has a null `addr`: row 3 in the first file, 8 in the second.
+    assert_equal(
+        back.scan().filter('["=","addr.country","xx"]').to_table().num_rows(),
+        5,
+    )
+    assert_equal(
+        back.scan().filter('["=","addr.country","yy"]').to_table().num_rows(),
+        3,
+    )
+
+
+def _sql_catalog_column_defaults_on(backend: String) raises:
+    var cat = fresh_sql_catalog("defaults", backend)
+    cat.create_namespace("db")
+    var schema = Schema.parse(WRITE_SCHEMA)
+    _ = cat.create_table(
+        "db",
+        "t",
+        schema,
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        3,
+    )
+    var first = List[RecordBatch]()
+    first.append(write_batch(schema, 0, 5))
+    _ = cat.append("db", "t", first)
+    var u = UpdateSchema()
+    u.add_column("note", "string", default=Datum.string_("old"))
+    u.set_column_default("note", Datum.string_("new"))
+    _ = cat.update_schema("db", "t", u)
+    var loaded = cat.load_table("db", "t").metadata.schema()
+    assert_equal(_field_named(loaded, "note").initial_default, '"old"')
+    assert_equal(_field_named(loaded, "note").write_default, '"new"')
+    var second = List[RecordBatch]()
+    second.append(write_batch(schema, 5, 3))
+    _ = cat.append("db", "t", second)
+    var t = cat.load_table("db", "t")
+    assert_equal(t.scan().filter('["=","note","old"]').to_table().num_rows(), 5)
+    assert_equal(t.scan().filter('["=","note","new"]').to_table().num_rows(), 3)
+
+
+def test_sql_catalog_column_defaults() raises:
+    for backend in sql_catalog_backends():
+        _sql_catalog_column_defaults_on(backend)
+
+
+def test_rest_column_defaults() raises:
+    """Through the mock REST server: the defaults travel in `add-schema`."""
+    if getenv("ICEBERG_TEST_REST", "") == "":
+        print("  (skipped: no ICEBERG_TEST_REST)")
+        return
+    var catalog = rest_write_catalog()
+    var schema = Schema.parse(WRITE_SCHEMA)
+    var name = String("column_defaults_v3")
+    _ = catalog.create_table(
+        String("wr"),
+        name,
+        schema,
+        PartitionSpec.unpartitioned(),
+        Dict[String, String](),
+        3,
+    )
+    var first = List[RecordBatch]()
+    first.append(write_batch(schema, 0, 4))
+    _ = catalog.append(String("wr"), name, first)
+    var u = UpdateSchema()
+    u.add_column("qty", "int", required=True, default=Datum.int_(1))
+    u.set_column_default("qty", Datum.int_(2))
+    _ = catalog.update_schema(String("wr"), name, u)
+    var loaded = catalog.load_table(String("wr"), name).metadata.schema()
+    assert_equal(_field_named(loaded, "qty").initial_default, "1")
+    assert_equal(_field_named(loaded, "qty").write_default, "2")
+    var second = List[RecordBatch]()
+    second.append(write_batch(schema, 4, 2))
+    _ = catalog.append(String("wr"), name, second)
+    var t = catalog.load_table(String("wr"), name)
+    assert_equal(t.scan().filter('["=","qty",1]').to_table().num_rows(), 4)
+    assert_equal(t.scan().filter('["=","qty",2]').to_table().num_rows(), 2)
 
 
 # ══ scan memory (#138) ══════════════════════════════════════════════════════
