@@ -10,6 +10,8 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-07
+
 ### Added
 
 - `compute_table_stats` on `SqlCatalog` and `GlueCatalog`, and decoding of serial version 4 (compressed) theta sketches (#120).
