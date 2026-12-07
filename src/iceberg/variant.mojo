@@ -480,7 +480,7 @@ def parse_variant_shredding(text: String) raises -> VariantShredding:
     """A shredding shape spelt with Iceberg's type names:
     `struct<name: type, ...>` for an object's fields, `list<type>` for an
     array's elements, and a primitive — `boolean`, `int`, `long`, `float`,
-    `double`, `decimal(P, S)` (P from 19), `date`, `time`, `timestamp`,
+    `double`, `decimal(P, S)`, `date`, `time`, `timestamp`,
     `timestamptz`, `timestamp_ns`, `timestamptz_ns`, `string`, `binary`,
     `uuid`. For example `struct<id: long, tags: list<string>>`. Field names
     cannot contain `<`, `>`, `,`, `:`, `(` or `)`."""
