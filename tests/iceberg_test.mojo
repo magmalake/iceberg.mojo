@@ -10938,10 +10938,11 @@ def test_variant_shredding_shape_parses() raises:
     assert_equal(s.types[d].precision, 20)
     assert_equal(s.types[d].scale, 2)
     assert_equal(parse_variant_shredding(" long ").kinds[0], SHRED_PRIMITIVE)
+    var small = parse_variant_shredding("decimal(9, 2)")
+    assert_equal(small.types[0].precision, 9)
     for bad in [
         String("struct<>"),
         String("list<int"),
-        String("decimal(9, 2)"),
         String("frob"),
         String("long long"),
         String("struct<a: int, a: int>"),
