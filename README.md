@@ -186,7 +186,7 @@ self-checked — the expected values come from them, never from this code. See
 | **(w)** PyIceberg **appends to a table we deleted from**, and we read the result | PyIceberg | ✅ 2 tables, 14 + 3 = 17 rows, our deletes still applied |
 | **(x′)** Nested columns **we write** — rows, and per-leaf metrics | PyIceberg **and** DuckDB, against the JSON the writer was fed | ✅ **4 / 4 tables** (v2, v3, `identity(addr.city)`, `bucket[4](addr.zip)`), 12 rows each, cell-exact both ways; `value_counts` and `null_value_counts` for all **8 nested leaves** equal to the level records the rows imply |
 | **(x″)** Delete and overwrite on a nested table | itself, cell by cell, before and after | ✅ a v3 **deletion vector** and a **copy-on-write rewrite** over struct + list + map columns leave every surviving row byte-identical; `overwrite`, `identity(addr.city)` and `bucket[4](addr.zip)` all round-trip |
-| **(x‴)** `variant` columns **we write** (v3), and a variant table **DuckDB** wrote, read here | DuckDB 1.5.5 (`iceberg_scan` and `read_parquet`) and fastavro; PyIceberg 0.11.1 has no variant type and refuses the metadata | ✅ 3 tables of ours (top level, in a struct, as a list element; a deletion vector and a copy-on-write rewrite) read by DuckDB as the JSON they were written from, with counts and no bounds in the manifests; DuckDB's own table — **shredded** files and a deletion vector of its own — read here as DuckDB reads it; a 4th table of ours with `v` written **shredded**, read by DuckDB the same way and its `typed_value` columns checked with pyarrow (`tools/verify_variant.py`) |
+| **(x‴)** `variant` columns **we write** (v3), and a variant table **DuckDB** wrote, read here | DuckDB 1.5.5 (`iceberg_scan` and `read_parquet`) and fastavro; PyIceberg 0.11.1 has no variant type and refuses the metadata | ✅ 3 tables of ours (top level, in a struct, as a list element; a deletion vector and a copy-on-write rewrite) read by DuckDB as the JSON they were written from, with counts and no bounds in the manifests; DuckDB's own table — **shredded** files and a deletion vector of its own — read here as DuckDB reads it; 3 more of ours **shredded** — `v` to a given shape, the variants in the struct and the list by their dotted names, and every variant to the shape inferred from the data (`write.parquet.shred-variants`) — read by DuckDB the same way, their `typed_value` columns checked with pyarrow and their per-path bounds checked against every value of each file (`tools/verify_variant.py`) |
 | **(y)** A nested scan over the **Arrow C Data Interface** | `pyarrow.Array._import_from_c` | ✅ **20 columns** across 4 tables imported into pyarrow and equal to PyIceberg's own read — structs, lists and maps with their children |
 | **(z)** Metadata tables — `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests`, `files` | PyIceberg `table.inspect` | ✅ **72 / 72** (12 tables × 6), column by column: name, Arrow type, nullability and every cell |
 | **(z′)** Branches and tags **we make and write to** — ref types, snapshots, retention, each ref's rows; and refs **PyIceberg** made, read by us | PyIceberg **and** DuckDB | ✅ **2 / 2 tables** (v2, v3) with 6 refs each after an expiry; 3 PyIceberg refs over the filesystem and 3 over the SQL catalog read back alike |
@@ -952,21 +952,49 @@ parquet.mojo does the encoding; this library maps the Iceberg type onto it:
   null), and a column built with parquet.mojo's `VariantColumnBuilder`
   appends as it is. The manifest gets the column's size and its value and
   null counts, and no bounds.
-- **Shredding on write** is opt-in per top-level column, with the table
-  property `write.parquet.variant-shredding.<column>` set to a shape in
-  Iceberg's type names, such as `struct<kind: string, at: list<long>>`
-  (`struct<…>` for object fields, `list<…>` for array elements, and
-  `boolean`, `int`, `long`, `float`, `double`, `decimal(P, S)` with P from
-  19, `date`, `time`, `timestamp[tz][_ns]`, `string`, `binary`, `uuid`).
-  Every file written from then on — appends, overwrites, copy-on-write
-  rewrites — shreds that column; parquet.mojo puts values of the shape's
-  types into `typed_value` and leaves the rest in `value`. This is not an
-  Iceberg property: Java's `write.parquet.shred-variants` infers the shape,
-  which is not implemented here. Variants inside a struct, list or map are
-  not shredded, and the manifest still gets no per-path bounds.
+- **Shredding on write, to a shape you give,** with the table property
+  `write.parquet.variant-shredding.<column>` set to a shape in Iceberg's
+  type names, such as `struct<kind: string, at: list<long>>` (`struct<…>`
+  for object fields, `list<…>` for array elements, and `boolean`, `int`,
+  `long`, `float`, `double`, `decimal(P, S)`, `date`,
+  `time`, `timestamp[tz][_ns]`, `string`, `binary`, `uuid`). `<column>` is
+  the variant's full dotted name, so a nested variant is shredded the same
+  way: `v` at the top level, `s.inner` in a struct, `l.element` for a
+  list's elements, `m.key` / `m.value` in a map. A name that is not a
+  variant is refused; one that is not a column at all is ignored. This is
+  not an Iceberg property.
+- **Shredding on write, to a shape inferred from the data,** with Iceberg's
+  own `write.parquet.shred-variants=true`: every variant column without an
+  explicit shape gets one per data file, inferred from the file's first
+  `write.parquet.variant-inference-buffer-size` rows (100), by the rules of
+  Java's `VariantShreddingAnalyzer` (Iceberg 1.12): a path is shredded only
+  when all its values are of one type family (integer widths widen to the
+  widest seen), a top-level variant of mixed families is not shredded,
+  object fields seen in fewer than 10% of the values are left out, at most
+  300 per object, 50 levels deep. It differs from Java in three places:
+  a field with an empty name is not
+  shredded, an integer narrower than the inferred column is shredded into it
+  rather than left in `value`, and variants inside a struct, list or map are
+  inferred too, where Java infers top-level columns only. An explicit shape
+  wins over inference. Every file written — appends, overwrites,
+  copy-on-write rewrites — follows both properties; parquet.mojo puts values
+  of the shape's types into `typed_value` and leaves the rest in `value`.
+- **Bounds.** A shredded column's manifest entry gets the spec's per-path
+  bounds: a Variant object keyed by normalized JSON path (`$['a']['b']`, or
+  `$` when the whole variant is one primitive), serialized as metadata then
+  value, as Java writes them. A path gets bounds when it is a shredded
+  primitive under objects only (not inside an array) and its residual
+  `value` holds nothing but nulls; strings and binary are truncated as
+  `write.metadata.metrics.default`'s `truncate(16)` says. UUID paths get
+  none (Java orders them across row groups by `UUID.compareTo`, which is not
+  Parquet's order). `iceberg.variant.variant_bound_json` renders a bound as
+  JSON. Nothing here prunes on them; Java does.
 - **Checked against** DuckDB 1.5.5 both ways (`pixi run verify-writes`)
-  and Spark 4.1 with Iceberg 1.12 both ways, shredded and not (`pixi run
-  spark-oracle`); a shredded table Spark wrote is a test fixture.
+  and Spark 4.1 with Iceberg 1.12 both ways, shredded and not, inferred and
+  nested shapes included (`pixi run spark-oracle`); the shapes we infer and
+  the bounds we write are compared with Spark's for the same rows (byte for
+  byte where both have the same paths). A shredded table Spark wrote is a
+  test fixture.
 - **Output.** `cell`, `to_json`, `to_csv` and `iceberg-mojo cat` print a
   variant as its JSON value; `variant_at` / `variant_json` read one cell of
   a batch back, and `iceberg-mojo inspect` spells the type
@@ -1245,7 +1273,7 @@ one from the conda `postgresql` package; no Docker).
 | Encryption | Neither Parquet modular encryption nor Iceberg's `encryption-keys` are applied. |
 | A *safe* filesystem commit over an object store | There is no atomic create-if-absent on S3, so two writers can both believe they won. The spec says the same; use a REST catalog. |
 | `remote-signing` delegation | `vended-credentials` is implemented; remote signing is not. |
-| Inferred variant shredding, nested shredding, and variant bounds | A top-level variant is shredded only to a shape given in a table property; nothing infers one as Java's `write.parquet.shred-variants` does, and variants inside a struct, list or map are written unshredded. The spec's per-path bounds are not written: they need the shredded columns' statistics turned into Variant values under normalized JSON paths, and nothing prunes on a variant to use them. |
+| Some variant bounds | No bounds for paths inside a variant array, nor for UUID paths, as Java writes none for the first and orders the second differently from Parquet. Nothing here prunes on variant bounds. |
 
 ## Performance
 
@@ -1704,7 +1732,7 @@ Maven Central, checks their checksums, and keeps them in
 our tables by their metadata file and writes its own into a Hadoop catalog
 under `build/spark-oracle-work`. Each check prints `ok` or `FAIL`, and the
 exit status is the verdict. `tools/spark_oracle/spark_oracle.py` describes
-the four checks.
+the five checks.
 
 `pixi run spark-oracle --fixtures tests/fixtures/spark` also regenerates the
 two small Spark-written tables in `tests/fixtures/spark`. The test suite

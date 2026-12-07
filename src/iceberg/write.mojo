@@ -17,6 +17,7 @@ incremented so it stays an upper bound, and dropped when it cannot be.
 """
 
 from std.collections import Dict
+from std.memory import bitcast
 
 from parquet import (
     ByteSink,
@@ -27,9 +28,52 @@ from parquet import (
     WrittenFile,
     build_schema,
 )
-from parquet.arrow import ArrayArena, ArrayData
+from parquet.arrow import (
+    AT_BINARY,
+    AT_BOOL,
+    AT_DATE32,
+    AT_DECIMAL128,
+    AT_FLOAT32,
+    AT_FLOAT64,
+    AT_INT16,
+    AT_INT32,
+    AT_INT64,
+    AT_INT8,
+    AT_TIME64,
+    AT_TIMESTAMP,
+    AT_UTF8,
+    TU_MICRO,
+    TU_NANO,
+    ArrayArena,
+    ArrayData,
+)
 from parquet_full import AllCodecs
-from parquet.variant_shred import VariantShredding, shred_variant
+from parquet.schema import REP_REPEATED, ParquetSchema
+from parquet.variant import (
+    VT_BINARY,
+    VT_DATE,
+    VT_DOUBLE,
+    VT_FLOAT,
+    VT_INT16,
+    VT_INT32,
+    VT_INT64,
+    VT_INT8,
+    VT_STRING,
+    VT_TIME_NTZ,
+    VT_TRUE,
+    VariantBuilder,
+    encode_binary,
+    encode_bool,
+    encode_date,
+    encode_decimal,
+    encode_double,
+    encode_float,
+    encode_int_as,
+    encode_string,
+    encode_time,
+    encode_timestamp,
+)
+from parquet.variant_shred import VariantShredding
 from parquet.stats import (
     SV_BYTES,
     SV_FLOAT,
@@ -76,6 +120,13 @@ from .types import (
 )
 from .util import uuid4, zero_pad
 from .variant import parse_variant_shredding
+from .variant_shred import (
+    DEFAULT_INFERENCE_ROWS,
+    infer_variant_shredding,
+    java_string_less,
+    shred_sites,
+    variant_sites,
+)
 from .values import (
     Datum,
     civil_from_days,
@@ -115,7 +166,22 @@ a shape such as `struct<id: long, tags: list<string>>` (see
 `iceberg.variant.parse_variant_shredding`) writes the top-level variant
 column `<column>` shredded to that shape. Unset, variants are written
 unshredded. Iceberg Java's `write.parquet.shred-variants` infers a shape from
-the data instead; that is not implemented here."""
+the data instead; see `PROP_SHRED_VARIANTS`.
+
+`<column>` is the variant's full dotted name, as `Schema` gives it: `v` at
+the top level, `s.inner` in a struct, `l.element` for the elements of a
+list, `m.key` and `m.value` for a map's keys and values."""
+comptime PROP_SHRED_VARIANTS = String("write.parquet.shred-variants")
+"""Iceberg's property: `true` infers a shredding shape for each variant
+column with no `PROP_VARIANT_SHREDDING_PREFIX` shape, per data file, from
+the file's first rows, as Iceberg Java does (`iceberg.variant_shred`).
+Anything other than `true` (in any case) is false, as Java's
+`Boolean.parseBoolean` reads it."""
+comptime PROP_VARIANT_INFERENCE_ROWS = String(
+    "write.parquet.variant-inference-buffer-size"
+)
+"""Iceberg's property: how many of a data file's first rows the shape is
+inferred from (100)."""
 
 
 def codec_value(name: String) raises -> Int32:
@@ -161,9 +227,15 @@ struct WriteOptions(Copyable, Defaultable, Movable):
     `WriterOptions.num_workers`): 1, the default, encodes on the calling
     thread, 0 on every core. The files are the same either way."""
     var variant_shredding: Dict[String, VariantShredding]
-    """Top-level variant columns to write shredded, by name, each with its
+    """Variant columns to write shredded, by full dotted name, each with its
     shape; empty, the default, writes every variant unshredded. Set from
     `PROP_VARIANT_SHREDDING_PREFIX` properties."""
+    var shred_variants: Bool
+    """Infer a shape for every other variant column (`PROP_SHRED_VARIANTS`).
+    Off by default."""
+    var variant_inference_rows: Int
+    """Rows of each file a shape is inferred from
+    (`PROP_VARIANT_INFERENCE_ROWS`)."""
 
     def __init__(out self):
         self.codec = String("zstd")
@@ -174,6 +246,8 @@ struct WriteOptions(Copyable, Defaultable, Movable):
         self.truncate = DEFAULT_METRICS_TRUNCATE
         self.num_workers = 1
         self.variant_shredding = Dict[String, VariantShredding]()
+        self.shred_variants = False
+        self.variant_inference_rows = DEFAULT_INFERENCE_ROWS
 
     @staticmethod
     def from_properties(properties: Dict[String, String]) raises -> Self:
@@ -188,6 +262,24 @@ struct WriteOptions(Copyable, Defaultable, Movable):
             o.compression_level = Int(properties[PROP_COMPRESSION_LEVEL])
         if PROP_DICT_SIZE in properties:
             o.use_dictionary = Int(properties[PROP_DICT_SIZE]) != 0
+        if PROP_SHRED_VARIANTS in properties:
+            o.shred_variants = properties[PROP_SHRED_VARIANTS].lower() == "true"
+        if PROP_VARIANT_INFERENCE_ROWS in properties:
+            var raw = properties[PROP_VARIANT_INFERENCE_ROWS]
+            var n = 0
+            try:
+                n = Int(raw)
+            except:
+                n = 0
+            if n < 1:
+                raise Error(
+                    "iceberg: table property '"
+                    + PROP_VARIANT_INFERENCE_ROWS
+                    + "' must be a positive number of rows, not '"
+                    + raw
+                    + "'"
+                )
+            o.variant_inference_rows = n
         for entry in properties.items():
             if entry.key.startswith(PROP_VARIANT_SHREDDING_PREFIX):
                 var column = String(
@@ -685,66 +777,57 @@ def write_parquet_to[
     encoded, and returning the footer the writer wrote — which is what the
     `data_file` is built from.
 
-    A top-level variant column named in `options.variant_shredding` is
-    written shredded: the columns are then copied into an arena of their own
-    with that one shredded, as the writer takes one arena."""
-    var shapes = List[String]()
+    A variant column named in `options.variant_shredding`, or any other
+    when `options.shred_variants` is on and inference finds a shape for
+    it, is written shredded: the columns are then copied into an arena of
+    their own with those shredded, as the writer takes one arena. With
+    neither, the arrays are written as they are."""
+    if len(options.variant_shredding) == 0 and not options.shred_variants:
+        return _write_parquet_to(arena, roots, schema, options, sink)
+    var sites = variant_sites(
+        arena, roots, schema, options.variant_inference_rows
+    )
+    var shapes = List[Optional[VariantShredding]]()
     var any_shredded = False
-    for k in range(len(roots)):
-        shapes.append(_shredding_for(arena, roots[k], schema, options))
-        any_shredded = any_shredded or shapes[k].byte_length() > 0
+    for k in range(len(sites)):
+        var name = schema.name_of(sites[k].field_id)
+        if name in options.variant_shredding:
+            shapes.append(options.variant_shredding[name].copy())
+        elif options.shred_variants:
+            shapes.append(
+                infer_variant_shredding(arena, sites[k].node, sites[k].sample)
+            )
+        else:
+            shapes.append(None)
+        any_shredded = any_shredded or Bool(shapes[k])
     if not any_shredded:
         return _write_parquet_to(arena, roots, schema, options, sink)
     var own = ArrayArena()
     var own_roots = List[Int]()
     for k in range(len(roots)):
-        var copied = subtree_copy(arena, roots[k], own)
-        if shapes[k].byte_length() > 0:
-            copied = shred_variant(
-                own, copied, options.variant_shredding[shapes[k]]
-            )
-        own_roots.append(copied)
+        own_roots.append(subtree_copy(arena, roots[k], own))
+    var own_sites = variant_sites(own, own_roots, schema, 0)
+    if len(own_sites) != len(sites):
+        raise Error("iceberg: variant columns changed while being copied")
+    shred_sites(own, own_roots, own_sites, shapes)
     return _write_parquet_to(own, own_roots, schema, options, sink)
-
-
-def _shredding_for(
-    arena: ArrayArena, root: Int, schema: Schema, options: WriteOptions
-) raises -> String:
-    """The key of `options.variant_shredding` that applies to the column at
-    `root`, or "" for none: the column has to be a top-level variant of
-    `schema`, found by its field id."""
-    if len(options.variant_shredding) == 0:
-        return String("")
-    var fid = Int(arena.nodes[root].field_id)
-    if fid < 0 or not schema.has_field(fid):
-        return String("")
-    var top = schema.columns()
-    for k in range(len(top)):
-        if top[k].id != fid:
-            continue
-        if not schema.store.is_variant(top[k].type):
-            return String("")
-        if top[k].name in options.variant_shredding:
-            return top[k].name.copy()
-    return String("")
 
 
 def check_variant_shredding(schema: Schema, options: WriteOptions) raises:
     """Raise if a column `options.variant_shredding` names is in `schema` but
-    is not a top-level variant. A name that is not a column at all — one
-    since dropped, say — is ignored, so that it never stops a write."""
+    is not a variant. A name that is not a column at all — one since
+    dropped, say — is ignored, so that it never stops a write."""
     if len(options.variant_shredding) == 0:
         return
-    var top = schema.columns()
     for entry in options.variant_shredding.items():
-        for k in range(len(top)):
-            if top[k].name == entry.key and not schema.store.is_variant(
-                top[k].type
+        for k in range(len(schema.flat)):
+            if schema.flat[k].name == entry.key and not schema.store.is_variant(
+                schema.flat[k].type
             ):
                 raise Error(
                     "iceberg: cannot shred '"
                     + entry.key
-                    + "': only a top-level variant column can be shredded"
+                    + "': only a variant column can be shredded"
                 )
 
 
@@ -872,7 +955,7 @@ def data_file_from_footer(
                     m.upper_bound = cut[0].copy()
                     m.has_upper = True
         metrics.append(m^)
-    _variant_metrics(meta, schema, sizes, metrics)
+    _variant_metrics(meta, schema, sizes, metrics, options.truncate)
 
     return DataFile(
         CONTENT_DATA,
@@ -905,14 +988,15 @@ def _variant_metrics(
     schema: Schema,
     mut sizes: List[ColumnMetrics],
     mut metrics: List[ColumnMetrics],
+    truncate: Int,
 ) raises:
     """Metrics for each variant column: the field id is on the Parquet group,
     and its `metadata` and `value` leaves have none, so the leaf loop above
     never sees them. The size is every leaf under the group; the value and
     null counts are the `metadata` leaf's, which is null exactly where the
     variant is — a variant null inside a present value is not a null value,
-    as the spec says. No bounds: the spec's variant bounds are per-path
-    objects, and nothing here writes them."""
+    as the spec says. A shredded column also gets the spec's per-path
+    bounds (`_variant_bounds`); an unshredded one has none."""
     var ps = build_schema(meta.schema)
     for g in range(len(ps.nodes)):
         ref group = ps.nodes[g]
@@ -964,7 +1048,336 @@ def _variant_metrics(
         if has_nulls:
             m.null_value_count = nulls
             m.has_null_value_count = True
+        var bounds = _variant_bounds(meta, ps, g, truncate)
+        if bounds:
+            m.lower_bound = bounds.value()[0].copy()
+            m.upper_bound = bounds.value()[1].copy()
+            m.has_lower = True
+            m.has_upper = True
         metrics.append(m^)
+
+
+# ── per-path bounds of a shredded variant ───────────────────────────────────
+@fieldwise_init
+struct _PathBound(Copyable, Movable):
+    var path: String
+    """The normalized JSON path, `$['a']['b']`, or `$` for the root."""
+    var lower: List[UInt8]
+    var has_lower: Bool
+    var upper: List[UInt8]
+    var has_upper: Bool
+
+
+def normalized_path(names: List[String]) -> String:
+    """`$` followed by `['name']` per object field, escaped as RFC 9535's
+    normalized paths are (and Java's `PathUtil.toNormalizedPath`)."""
+    var out = String("$")
+    for k in range(len(names)):
+        out += "['"
+        for cp in names[k].codepoints():
+            var c = Int(cp.to_u32())
+            if c == 0x08:
+                out += "\\b"
+            elif c == 0x09:
+                out += "\\t"
+            elif c == 0x0A:
+                out += "\\n"
+            elif c == 0x0C:
+                out += "\\f"
+            elif c == 0x0D:
+                out += "\\r"
+            elif c == 0x27:
+                out += "\\'"
+            elif c == 0x5C:
+                out += "\\\\"
+            elif c < 0x20:
+                out += "\\u00"
+                out += _hex_digit(c >> 4)
+                out += _hex_digit(c & 0xF)
+            else:
+                out += String(cp)
+        out += "']"
+    return out^
+
+
+def _hex_digit(d: Int) -> String:
+    return String(chr(d + 48 if d < 10 else d + 87))
+
+
+def _child_of(ps: ParquetSchema, node: Int, name: StringSpan) -> Int:
+    for c in ps.nodes[node].children:
+        if ps.nodes[c].name == name:
+            return c
+    return -1
+
+
+def _value_all_null(
+    meta: FileMetaData, ps: ParquetSchema, node: Int
+) raises -> Bool:
+    """Whether every row of the shredded `value` leaf at `node` is null or a
+    variant null, by its statistics alone; False when they do not say."""
+    var leaf = ps.nodes[node].leaf
+    for rg in range(len(meta.row_groups)):
+        ref chunk = meta.row_groups[rg].columns[leaf]
+        if not chunk.meta_data:
+            return False
+        ref cm = chunk.meta_data.value()
+        if not cm.statistics:
+            return False
+        var st = decode_stats(ps.leaves[leaf], cm.statistics.value())
+        if st.has_min_max:
+            # Only variant nulls (the one byte 0x00) besides the nulls.
+            if (
+                len(st.min.b) > 0
+                and st.min.b[0] == 0
+                and len(st.max.b) > 0
+                and st.max.b[0] == 0
+            ):
+                continue
+            return False
+        if not st.has_null_count or st.null_count != cm.num_values:
+            return False
+    return True
+
+
+def _bound_type(ps: ParquetSchema, leaf: Int) -> Int:
+    """The Variant type a shredded primitive's bounds are written as, from
+    its Parquet column (what Java's `ParquetVariantUtil.convert` gives), or
+    -1 when it gets none. A decimal is `VT_DECIMAL16` here and re-encoded at
+    its precision's width; a timestamp says its unit and zone itself.
+
+    UUID bounds are left out: Java orders UUIDs across row groups by
+    `java.util.UUID.compareTo`, which compares signed halves and so
+    disagrees with the unsigned byte order Parquet's statistics use."""
+    ref t = ps.leaves[leaf].arrow
+    var id = t.id
+    if t.extension != "":
+        return -1
+    if id == AT_BOOL:
+        return VT_TRUE
+    if id == AT_INT8:
+        return VT_INT8
+    if id == AT_INT16:
+        return VT_INT16
+    if id == AT_INT32:
+        return VT_INT32
+    if id == AT_INT64:
+        return VT_INT64
+    if id == AT_FLOAT32:
+        return VT_FLOAT
+    if id == AT_FLOAT64:
+        return VT_DOUBLE
+    if id == AT_UTF8:
+        return VT_STRING
+    if id == AT_BINARY:
+        return VT_BINARY
+    if id == AT_DATE32:
+        return VT_DATE
+    if id == AT_TIME64 and t.unit == TU_MICRO:
+        return VT_TIME_NTZ
+    if id == AT_TIMESTAMP and (t.unit == TU_MICRO or t.unit == TU_NANO):
+        return _VT_ANY_TIMESTAMP
+    if id == AT_DECIMAL128:
+        return _VT_ANY_DECIMAL
+    return -1
+
+
+comptime _VT_ANY_TIMESTAMP = 1000
+comptime _VT_ANY_DECIMAL = 1001
+
+
+def _stat_int128(v: ScalarValue) -> Int128:
+    """A decimal statistic: an INT32/INT64 one as is, a fixed-length one as
+    big-endian two's complement."""
+    if v.kind != SV_BYTES:
+        return Int128(v.i)
+    var u = UInt128(0)
+    for k in range(len(v.b)):
+        u = (u << 8) | UInt128(v.b[k])
+    var bits = 8 * len(v.b)
+    if bits > 0 and bits < 128 and (v.b[0] & 0x80) != 0:
+        u |= ~UInt128(0) << UInt128(bits)
+    return bitcast[DType.int128](u)
+
+
+def _bound_less(vt: Int, a: ScalarValue, b: ScalarValue) -> Bool:
+    if vt == _VT_ANY_DECIMAL:
+        return _stat_int128(a) < _stat_int128(b)
+    if vt == VT_FLOAT or vt == VT_DOUBLE:
+        return a.f < b.f
+    if vt == VT_STRING or vt == VT_BINARY:
+        var n = min(len(a.b), len(b.b))
+        for k in range(n):
+            if a.b[k] != b.b[k]:
+                return a.b[k] < b.b[k]
+        return len(a.b) < len(b.b)
+    return a.i < b.i
+
+
+def _encode_bound(
+    vt: Int, ps: ParquetSchema, leaf: Int, v: ScalarValue, mut out: List[UInt8]
+) raises:
+    ref t = ps.leaves[leaf].arrow
+    if vt == VT_TRUE:
+        encode_bool(out, v.i != 0)
+    elif vt == VT_INT8 or vt == VT_INT16 or vt == VT_INT32 or vt == VT_INT64:
+        encode_int_as(out, v.i, vt)
+    elif vt == VT_FLOAT:
+        encode_float(out, Float32(v.f))
+    elif vt == VT_DOUBLE:
+        encode_double(out, v.f)
+    elif vt == VT_STRING:
+        encode_string(out, Span(v.b))
+    elif vt == VT_BINARY:
+        encode_binary(out, Span(v.b))
+    elif vt == VT_DATE:
+        encode_date(out, Int32(v.i))
+    elif vt == VT_TIME_NTZ:
+        encode_time(out, v.i)
+    elif vt == _VT_ANY_TIMESTAMP:
+        encode_timestamp(out, v.i, t.tz != "", t.unit == TU_NANO)
+    else:
+        encode_decimal(out, _stat_int128(v), t.scale, t.precision)
+
+
+def _primitive_bound(
+    meta: FileMetaData,
+    ps: ParquetSchema,
+    node: Int,
+    path: String,
+    truncate: Int,
+    mut out: List[_PathBound],
+) raises:
+    """The bounds of one shredded primitive `typed_value`, as Java's
+    `ParquetMetrics` takes them: from every row group's statistics, none
+    at all if a row group has none or a bound is NaN."""
+    var leaf = ps.nodes[node].leaf
+    var vt = _bound_type(ps, leaf)
+    if vt < 0:
+        return
+    var lo = ScalarValue()
+    var hi = ScalarValue()
+    var have = False
+    for rg in range(len(meta.row_groups)):
+        ref chunk = meta.row_groups[rg].columns[leaf]
+        if not chunk.meta_data:
+            return
+        ref cm = chunk.meta_data.value()
+        if not cm.statistics:
+            return
+        var st = decode_stats(ps.leaves[leaf], cm.statistics.value())
+        if not st.has_min_max:
+            if not st.has_null_count:
+                return
+            continue
+        if not have:
+            lo = st.min.copy()
+            hi = st.max.copy()
+            have = True
+            continue
+        if _bound_less(vt, st.min, lo):
+            lo = st.min.copy()
+        if _bound_less(vt, hi, st.max):
+            hi = st.max.copy()
+    if not have:
+        return
+    if (vt == VT_FLOAT or vt == VT_DOUBLE) and (lo.f != lo.f or hi.f != hi.f):
+        return
+    var lower = List[UInt8]()
+    var upper = List[UInt8]()
+    var has_upper = True
+    if vt == VT_STRING or vt == VT_BINARY:
+        var kind = P_STRING if vt == VT_STRING else P_BINARY
+        lo.b = truncate_lower(lo.b, kind, truncate)
+        var cut = truncate_upper(hi.b, kind, truncate)
+        has_upper = cut[1]
+        hi.b = cut[0].copy()
+    _encode_bound(vt, ps, leaf, lo, lower)
+    if has_upper:
+        _encode_bound(vt, ps, leaf, hi, upper)
+    out.append(_PathBound(path, lower^, True, upper^, has_upper))
+
+
+def _pair_bounds(
+    meta: FileMetaData,
+    ps: ParquetSchema,
+    node: Int,
+    names: List[String],
+    truncate: Int,
+    mut out: List[_PathBound],
+) raises:
+    """Bounds under one `value`/`typed_value` pair, following Java's
+    `MetricsVariantVisitor`: a primitive gets bounds only when its `value`
+    holds nothing but nulls; an object's fields are visited whatever its
+    own `value` holds, since a shredded field cannot be there too; an
+    array, and everything inside one, gets none."""
+    var typed = _child_of(ps, node, "typed_value")
+    if typed < 0:
+        return
+    ref tn = ps.nodes[typed]
+    if tn.is_leaf:
+        var value = _child_of(ps, node, "value")
+        if value >= 0 and not _value_all_null(meta, ps, value):
+            return
+        _primitive_bound(meta, ps, typed, normalized_path(names), truncate, out)
+        return
+    if len(tn.children) == 1 and ps.nodes[tn.children[0]].repetition == (
+        REP_REPEATED
+    ):
+        return
+    for c in tn.children:
+        var more = names.copy()
+        more.append(ps.nodes[c].name)
+        _pair_bounds(meta, ps, c, more, truncate, out)
+
+
+def _variant_bounds(
+    meta: FileMetaData, ps: ParquetSchema, group: Int, truncate: Int
+) raises -> Optional[Tuple[List[UInt8], List[UInt8]]]:
+    """The `lower_bounds` and `upper_bounds` entries of a shredded variant
+    column: two Variant objects keyed by normalized path, each serialized as
+    its metadata followed by its value, sharing one metadata of every path
+    with a bound. None when no path has one, as for an unshredded column."""
+    var found = List[_PathBound]()
+    _pair_bounds(meta, ps, group, List[String](), truncate, found)
+    if len(found) == 0:
+        return None
+    # The metadata dictionary in Java's string order (a TreeSet there).
+    var order = List[Int]()
+    for k in range(len(found)):
+        order.append(k)
+    for i in range(1, len(order)):
+        var j = i
+        while j > 0 and java_string_less(
+            found[order[j]].path, found[order[j - 1]].path
+        ):
+            var tmp = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = tmp
+            j -= 1
+    var builder = VariantBuilder()
+    for k in order:
+        _ = builder.key_id(found[k].path)
+    var lo_names = List[String]()
+    var lo_values = List[List[UInt8]]()
+    var hi_names = List[String]()
+    var hi_values = List[List[UInt8]]()
+    for k in order:
+        if found[k].has_lower:
+            lo_names.append(found[k].path)
+            lo_values.append(found[k].lower.copy())
+        if found[k].has_upper:
+            hi_names.append(found[k].path)
+            hi_values.append(found[k].upper.copy())
+    var lower_value = List[UInt8]()
+    builder.object(lower_value, lo_names, lo_values)
+    var upper_value = List[UInt8]()
+    builder.object(upper_value, hi_names, hi_values)
+    var lower = builder.metadata()
+    var upper = lower.copy()
+    lower.extend(Span(lower_value))
+    upper.extend(Span(upper_value))
+    return (lower^, upper^)
 
 
 def _split_offsets(meta: FileMetaData) -> List[Int64]:

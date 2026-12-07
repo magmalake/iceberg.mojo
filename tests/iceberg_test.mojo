@@ -10982,8 +10982,16 @@ def test_variant_shredded_append_round_trip() raises:
                 continue
             assert_equal(m.value_count, 5)
             assert_equal(m.null_value_count, 1)
-            assert_false(m.has_lower)
-            assert_false(m.has_upper)
+            # One object per file (`a` is 0 or 5): `a` and `ok` get bounds,
+            # `tags`, an array, none.
+            assert_true(m.has_lower and m.has_upper)
+            var lo = variant_bound_json(m.lower_bound)
+            assert_true(
+                lo == "{\"$['a']\":0,\"$['ok']\":true}"
+                or lo == "{\"$['a']\":5,\"$['ok']\":true}",
+                lo,
+            )
+            assert_equal(variant_bound_json(m.upper_bound), lo)
     # The JSON output, and a filter on another column, see the same values.
     var rows = table.scan().filter('["=","id",5]').select(["v"]).to_table()
     assert_equal(rows.to_json(), '[{"v":{"a":5,"ok":true,"tags":["x","y"]}}]')
@@ -11022,7 +11030,7 @@ def test_variant_shredding_refusals() raises:
     # A column that is not a variant.
     var props = Dict[String, String]()
     props[PROP_VARIANT_SHREDDING_PREFIX + "id"] = String("long")
-    with assert_raises(contains="only a top-level variant column"):
+    with assert_raises(contains="only a variant column"):
         _ = shredded_variant_table(String("variant_shred_id"), props^)
     # A shape that does not parse.
     var bad = Dict[String, String]()
@@ -11034,6 +11042,328 @@ def test_variant_shredding_refusals() raises:
     gone[PROP_VARIANT_SHREDDING_PREFIX + "dropped"] = String("long")
     var table = shredded_variant_table(String("variant_shred_gone"), gone^)
     assert_equal(len(variant_cells(table)), 10)
+
+
+# ── inferred and nested variant shredding, per-path bounds ──────────────────
+from iceberg.variant import variant_bound_json
+from iceberg.variant_shred import ShapeInference
+from iceberg.write import PROP_SHRED_VARIANTS, PROP_VARIANT_INFERENCE_ROWS
+from parquet.variant import VariantBuilder, encode_decimal, variant_from_json
+from parquet.variant_shred import VariantShredding
+
+
+def _infer(values: List[String]) raises -> Optional[VariantShredding]:
+    var inference = ShapeInference()
+    for k in range(len(values)):
+        var pair = variant_from_json(values[k])
+        inference.add(Variant(Span(pair[0]), Span(pair[1])))
+    return inference.shape()
+
+
+def _add_decimal(
+    mut inference: ShapeInference, unscaled: Int128, scale: Int
+) raises:
+    """Add `{"d": <decimal>}`, which JSON cannot spell."""
+    var b = VariantBuilder()
+    var d = List[UInt8]()
+    encode_decimal(d, unscaled, scale)
+    var value = List[UInt8]()
+    b.object(value, [String("d")], [d^])
+    var meta = b.metadata()
+    inference.add(Variant(Span(meta), Span(value)))
+
+
+def _field(s: VariantShredding, node: Int, name: String) -> Int:
+    for k in range(len(s.names[node])):
+        if s.names[node][k] == name:
+            return s.kids[node][k]
+    return -1
+
+
+def test_variant_shape_inference_follows_java() raises:
+    """Java's `VariantShreddingAnalyzer` rules: one type family per path
+    (integer widths widen), mixed fields left out, rare fields pruned,
+    fields in Java's string order, arrays by their elements."""
+    var values = List[String]()
+    for i in range(20):
+        var a = String(i) if i % 2 == 0 else String(1000 + i)
+        var row = (
+            '{"a": '
+            + a
+            + ', "b": "s'
+            + String(i)
+            + '", "c": {"d": 1.5}, "tags": ["p", "q"], "m": '
+            + (String("1") if i % 3 == 0 else String('"x"'))
+            + ', "e": []'
+        )
+        if i == 0:
+            row += ', "rare": 1'
+        values.append(row + "}")
+    values.append(String("null"))
+    var s = _infer(values).value().copy()
+    var root = s.root()
+    assert_equal(s.kinds[root], SHRED_OBJECT)
+    assert_equal(len(s.names[root]), 4)
+    assert_equal(s.names[root][0], "a")
+    assert_equal(s.names[root][1], "b")
+    assert_equal(s.names[root][2], "c")
+    assert_equal(s.names[root][3], "tags")
+    var a = _field(s, root, "a")
+    assert_equal(s.kinds[a], SHRED_PRIMITIVE)
+    assert_equal(s.types[a].id, AT_INT16)
+    var c = _field(s, root, "c")
+    assert_equal(s.kinds[c], SHRED_OBJECT)
+    assert_equal(s.names[c][0], "d")
+    var tags = _field(s, root, "tags")
+    assert_equal(s.kinds[tags], SHRED_ARRAY)
+    # The top level of mixed families, or nothing but nulls: no shape.
+    assert_false(_infer(['{"a": 1}', '"text"']))
+    assert_false(_infer(["null", "null"]))
+    # Uniform primitives shred the root itself.
+    var top = _infer(['"x"', '"y"']).value().copy()
+    assert_equal(top.kinds[top.root()], SHRED_PRIMITIVE)
+    # Decimals widen to the most integer digits and the largest scale seen.
+    var small = ShapeInference()
+    _add_decimal(small, Int128(125), 2)
+    _add_decimal(small, Int128(-5), 3)
+    var sd = small.shape().value().copy()
+    var sdd = _field(sd, sd.root(), "d")
+    assert_equal(sd.types[sdd].precision, 4)
+    assert_equal(sd.types[sdd].scale, 3)
+    var wide = ShapeInference()
+    _add_decimal(wide, Int128(125), 2)
+    _add_decimal(wide, Int128(1234567890123456725), 2)
+    var big = wide.shape().value().copy()
+    var d = _field(big, big.root(), "d")
+    assert_equal(big.types[d].precision, 19)
+    assert_equal(big.types[d].scale, 2)
+    # Java's string order puts a character past the BMP before U+E000.
+    var order = _infer(['{"\\ue000": 1, "\\ud83d\\ude00": 2}']).value().copy()
+    assert_equal(order.names[order.root()][0], "\U0001F600")
+
+
+def _bound_table(
+    scenario: String, var props: Dict[String, String], rows: List[String]
+) raises -> Table:
+    """A v3 table of `id` and a variant `v`, one append of `rows`."""
+    var catalog = fresh_catalog(scenario)
+    var schema = Schema.parse(
+        '{"schema-id":0,"type":"struct","fields":['
+        '{"id":1,"name":"id","required":true,"type":"long"},'
+        '{"id":2,"name":"v","required":false,"type":"variant"}]}'
+    )
+    var table = catalog.create_table(
+        String("db"),
+        String("t"),
+        schema,
+        PartitionSpec.unpartitioned(),
+        props^,
+        3,
+    )
+    var ids = ColumnBuilder.of(schema, 1)
+    var v = NestedBuilder.of(schema, 2)
+    for k in range(len(rows)):
+        ids.add(Datum.long_(Int64(k)))
+        v.add(rows[k])
+    var batches = List[RecordBatch]()
+    batches.append(batch_of_columns([ids.build_tree(), v.build()]))
+    var tx = table.new_append()
+    tx.add_batches(batches)
+    _ = tx.commit()
+    table.refresh()
+    return table^
+
+
+def _variant_bounds_json(table: Table) raises -> Tuple[String, String]:
+    var tasks = table.scan().plan_files()
+    assert_equal(len(tasks), 1)
+    ref df = tasks[0].data_file
+    for k in range(len(df.metrics)):
+        ref m = df.metrics[k]
+        if m.field_id == 2:
+            assert_true(m.has_lower and m.has_upper)
+            return (
+                variant_bound_json(m.lower_bound),
+                variant_bound_json(m.upper_bound),
+            )
+    raise Error("no metrics for v")
+
+
+def test_variant_inferred_shredding_writes_bounds() raises:
+    """`write.parquet.shred-variants` infers the shape; the file gets a
+    bound per shredded primitive path whose residual is all null, keyed by
+    normalized path, strings truncated as `truncate(16)` says."""
+    var rows: List[String] = [
+        (
+            '{"n": 5, "s": "a string longer than sixteen", "x": 1.5,'
+            ' "o": {"p": 1}, "it\'s": true, "mixed": 1, "arr": [1, 2]}'
+        ),
+        (
+            '{"n": -3, "s": "b", "x": -2.5, "o": {"p": 7}, "it\'s": false,'
+            ' "mixed": "one"}'
+        ),
+        "null",
+        '{"n": 100, "x": 0.25, "arr": []}',
+    ]
+    var props = Dict[String, String]()
+    props[PROP_SHRED_VARIANTS] = String("TRUE")
+    var table = _bound_table(String("variant_infer_bounds"), props^, rows)
+    var cells = table.scan().select(["v"]).to_table()
+    var want: List[String] = [
+        (
+            '{"arr":[1,2],"it\'s":true,"mixed":1,"n":5,"o":{"p":1},'
+            '"s":"a string longer than sixteen","x":1.5}'
+        ),
+        '{"it\'s":false,"mixed":"one","n":-3,"o":{"p":7},"s":"b","x":-2.5}',
+        String("null"),
+        '{"arr":[],"n":100,"x":0.25}',
+    ]
+    assert_equal(cells.num_rows(), 4)
+    for r in range(4):
+        assert_equal(cells.cell(r, 0), want[r])
+    assert_false(cells.value(2, 0).valid)
+    var leaves = _leaves_of(table.scan().plan_files()[0].data_file.file_path)
+    assert_true("v.typed_value.n.typed_value" in leaves)
+    assert_true("v.typed_value.o.typed_value.p.typed_value" in leaves)
+    assert_true(
+        "v.typed_value.arr.typed_value.list.element.typed_value" in leaves
+    )
+    for k in range(len(leaves)):
+        assert_false(leaves[k].startswith("v.typed_value.mixed"), leaves[k])
+    var b = _variant_bounds_json(table)
+    assert_equal(
+        b[0],
+        (
+            "{\"$['it\\\\'s']\":false,\"$['n']\":-3,\"$['o']['p']\":1,"
+            '"$[\'s\']":"a string longer ","$[\'x\']":-2.5}'
+        ),
+    )
+    assert_equal(
+        b[1],
+        (
+            "{\"$['it\\\\'s']\":true,\"$['n']\":100,\"$['o']['p']\":7,"
+            '"$[\'s\']":"b","$[\'x\']":1.5}'
+        ),
+    )
+    # The `files` metadata table takes the bound bytes as they are.
+    var files = metadata_table("files", table.metadata, table.io, "")
+    assert_equal(files.num_rows, 1)
+
+
+def test_variant_inference_reads_the_first_rows() raises:
+    """`write.parquet.variant-inference-buffer-size` rows decide the shape;
+    the rows after them are written to it whatever they hold."""
+    var rows: List[String] = ['{"a": 1}', '{"a": "x"}', '{"a": "y"}']
+    var props = Dict[String, String]()
+    props[PROP_SHRED_VARIANTS] = String("true")
+    var all_rows = _bound_table(String("variant_infer_all"), props^, rows)
+    var leaves = _leaves_of(all_rows.scan().plan_files()[0].data_file.file_path)
+    for k in range(len(leaves)):
+        assert_false("typed_value" in leaves[k], leaves[k])
+    var one = Dict[String, String]()
+    one[PROP_SHRED_VARIANTS] = String("true")
+    one[PROP_VARIANT_INFERENCE_ROWS] = String("1")
+    var first = _bound_table(String("variant_infer_first"), one^, rows)
+    assert_true(
+        "v.typed_value.a.typed_value"
+        in _leaves_of(first.scan().plan_files()[0].data_file.file_path)
+    )
+    var cells = first.scan().select(["v"]).to_table()
+    for r in range(3):
+        assert_equal(cells.cell(r, 0), rows[r].replace(" ", ""))
+    # `a` holds strings in its residual, so it gets no bound, and no other
+    # path has one either.
+    for k in range(len(first.scan().plan_files()[0].data_file.metrics)):
+        ref m = first.scan().plan_files()[0].data_file.metrics[k]
+        if m.field_id == 2:
+            assert_false(m.has_lower)
+    var bad = Dict[String, String]()
+    bad[PROP_VARIANT_INFERENCE_ROWS] = String("0")
+    with assert_raises(contains=PROP_VARIANT_INFERENCE_ROWS):
+        _ = _bound_table(String("variant_infer_bad"), bad^, rows)
+
+
+def test_variant_nested_columns_shred() raises:
+    """Variants in a struct, a list and a map, shredded by their dotted
+    names and by inference; every cell reads back as written."""
+    var props = Dict[String, String]()
+    props[PROP_VARIANT_SHREDDING_PREFIX + "s.inner"] = String(
+        "struct<deep: list<long>>"
+    )
+    props[PROP_VARIANT_SHREDDING_PREFIX + "l.element"] = String(
+        "struct<x: long>"
+    )
+    var table = shredded_variant_table(String("variant_shred_nested"), props^)
+    var cells = variant_cells(table)
+    for i in range(10):
+        assert_equal(cells[Int64(i)], _want_variant_row(i), "row " + String(i))
+    var leaves = _leaves_of(table.scan().plan_files()[0].data_file.file_path)
+    assert_true(
+        "s.inner.typed_value.deep.typed_value.list.element.typed_value"
+        in leaves
+    )
+    assert_true("l.list.element.typed_value.x.typed_value" in leaves)
+    for k in range(len(leaves)):
+        if leaves[k].startswith("v.") or leaves[k].startswith("m."):
+            assert_false("typed_value" in leaves[k], leaves[k])
+
+    # Inference reaches them too: `s.inner` and `m.value` are objects of
+    # one shape, `l.element` and `v` mix families and stay unshredded. An
+    # explicit shape for `v` still wins.
+    var inferred = Dict[String, String]()
+    inferred[PROP_SHRED_VARIANTS] = String("true")
+    inferred[PROP_VARIANT_SHREDDING_PREFIX + "v"] = V_SHAPE
+    var t2 = shredded_variant_table(String("variant_infer_nested"), inferred^)
+    var cells2 = variant_cells(t2)
+    for i in range(10):
+        assert_equal(cells2[Int64(i)], _want_variant_row(i), "row " + String(i))
+    var l2 = _leaves_of(t2.scan().plan_files()[0].data_file.file_path)
+    assert_true(
+        "s.inner.typed_value.deep.typed_value.list.element.typed_value" in l2
+    )
+    assert_true("m.key_value.value.typed_value.q.typed_value" in l2)
+    assert_true("v.typed_value.a.typed_value" in l2)
+    for k in range(len(l2)):
+        if l2[k].startswith("l."):
+            assert_false("typed_value" in l2[k], l2[k])
+    # A nested variant's bounds: `s.inner`'s only primitive is in a list,
+    # which gets none, and `m.value.q` is per file.
+    for t in range(2):
+        ref df = t2.scan().plan_files()[t].data_file
+        for k in range(len(df.metrics)):
+            ref m = df.metrics[k]
+            if m.field_id == 10:
+                var lo = variant_bound_json(m.lower_bound)
+                assert_true(lo.startswith("{\"$['q']\":"), lo)
+            if m.field_id == 4:
+                assert_false(m.has_lower)
+    # Not a variant: refused, by its nested name too.
+    var bad = Dict[String, String]()
+    bad[PROP_VARIANT_SHREDDING_PREFIX + "s.n"] = String("long")
+    with assert_raises(contains="only a variant column"):
+        _ = shredded_variant_table(String("variant_shred_not_variant"), bad^)
+
+
+def test_variant_bounds_from_spark_decode() raises:
+    """The per-path bounds Spark wrote for its shredded table read back as
+    variant objects keyed by normalized path."""
+    var t = _spark_fixture(String("variant_shredded"))
+    var tasks = t.scan().plan_files()
+    var seen = 0
+    for k in range(len(tasks)):
+        ref df = tasks[k].data_file
+        for j in range(len(df.metrics)):
+            ref m = df.metrics[j]
+            if m.field_id != 2 or not m.has_lower:
+                continue
+            var lo = variant_bound_json(m.lower_bound)
+            var hi = variant_bound_json(m.upper_bound)
+            assert_true("\"$['b']\":" in lo, lo)
+            assert_true("\"$['c']['d']\":" in hi, hi)
+            seen += 1
+    assert_equal(seen, len(tasks))
+    var files = metadata_table("files", t.metadata, t.io, "")
+    assert_true(files.num_rows > 0)
 
 
 def main() raises:
