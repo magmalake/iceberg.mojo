@@ -38,8 +38,27 @@ useful if another engine can union it with its own:
   This is what datasketches-cpp writes (and Java reads); the hashes are written
   ascending (the *ordered* flag). Reading also accepts Java's single-item
   flag (32), unordered sketches and an empty sketch with no seed hash.
-  Serial versions 1 and 2 (pre-2016) and the bit-packed serial version 4 that
-  datasketches-cpp writes only when asked to `compress` are refused.
+  Serial versions 1 and 2 (pre-2016) are refused.
+* **Compressed compact serialization**, serial version 4, read only: what
+  datasketches-cpp's `serialize(compress=true)` and datasketches-java's
+  `toByteArrayCompressed()` write for an ordered sketch with at least two
+  hashes, or one in estimation mode (anything else stays version 3):
+
+      byte 0     preamble longs (1 exact, 2 estimation mode)
+      byte 1     serial version (4)
+      byte 2     family (3, compact)
+      byte 3     entry bits: the width of every packed delta
+      byte 4     entry-count bytes (1-4)
+      byte 5     flags, as in version 3
+      bytes 6-7  seed hash
+      — 2 preamble longs: theta at bytes 8-15
+      then the retained count, little-endian in entry-count bytes, then the
+      ascending hashes as deltas (the first from 0), each entry-bits wide,
+      packed most significant bit first, the last byte zero-padded.
+
+  The Puffin `apache-datasketches-theta-v1` blob is the version 3 form, so
+  version 4 is decoded (into the same `CompactThetaSketch`) and never
+  written.
 
 The estimate is `retained / (theta / 2^63-1)`, exact (the retained count) while
 theta is still at its maximum. The `ndv` property Iceberg writes next to the
@@ -54,6 +73,9 @@ comptime MAX_THETA: UInt64 = 0x7FFFFFFFFFFFFFFF
 """Theta at its maximum (2^63 - 1): the sketch is exact."""
 
 comptime SERIAL_VERSION: UInt8 = 3
+comptime SERIAL_VERSION_COMPRESSED: UInt8 = 4
+"""The bit-packed compact form DataSketches writes when asked to compress;
+read, never written."""
 comptime FAMILY_COMPACT: UInt8 = 3
 comptime FLAG_BIG_ENDIAN: UInt8 = 1
 comptime FLAG_READ_ONLY: UInt8 = 2
@@ -345,7 +367,8 @@ struct CompactThetaSketch(Copyable, Movable, Writable):
         data: Span[UInt8, _], seed: UInt64 = DEFAULT_SEED
     ) raises -> Self:
         """Read a compact sketch written by DataSketches (Java or C++) or by
-        `serialize`; checks the seed fingerprint against `seed`."""
+        `serialize`, in serial version 3 or the compressed version 4; checks
+        the seed fingerprint against `seed`."""
         if len(data) < 8:
             raise Error("iceberg: theta sketch shorter than its preamble")
         var pre = Int(data[0] & 0x3F)
@@ -353,16 +376,13 @@ struct CompactThetaSketch(Copyable, Movable, Writable):
         var family = data[2]
         var flags = data[5]
         var sh = UInt16(data[6]) | (UInt16(data[7]) << 8)
-        if ver == 4:
-            raise Error(
-                "iceberg: theta sketch serial version 4 (bit-packed) is not"
-                " supported; only serial version 3"
-            )
+        if ver == SERIAL_VERSION_COMPRESSED:
+            return Self._deserialize_compressed(data, seed)
         if ver != SERIAL_VERSION:
             raise Error(
                 "iceberg: theta sketch serial version "
                 + String(Int(ver))
-                + " is not supported; only serial version 3"
+                + " is not supported; only serial versions 3 and 4"
             )
         if family != FAMILY_COMPACT:
             raise Error(
@@ -422,6 +442,94 @@ struct CompactThetaSketch(Copyable, Movable, Writable):
         for k in range(count):
             entries.append(_le64(data, start + 8 * k))
         return Self(False, theta, sh, entries^, ordered)
+
+    @staticmethod
+    def _deserialize_compressed(
+        data: Span[UInt8, _], seed: UInt64
+    ) raises -> Self:
+        """Serial version 4 (see the module doc): the preamble, then the
+        hashes' ascending deltas bit-packed most significant bit first."""
+        var pre = Int(data[0] & 0x3F)
+        var entry_bits = Int(data[3])
+        var count_bytes = Int(data[4])
+        var flags = data[5]
+        var sh = UInt16(data[6]) | (UInt16(data[7]) << 8)
+        if data[2] != FAMILY_COMPACT:
+            raise Error(
+                "iceberg: theta sketch family "
+                + String(Int(data[2]))
+                + " is not the compact family (3)"
+            )
+        if (flags & FLAG_BIG_ENDIAN) != 0:
+            raise Error("iceberg: big-endian theta sketches are not supported")
+        var expected = seed_hash(seed)
+        if (flags & FLAG_EMPTY) != 0:
+            return Self(True, MAX_THETA, expected, List[UInt64](), True)
+        if sh != expected:
+            raise Error(
+                "iceberg: theta sketch seed hash "
+                + String(Int(sh))
+                + " does not match seed "
+                + String(seed)
+                + " ("
+                + String(Int(expected))
+                + ")"
+            )
+        if pre != 1 and pre != 2:
+            raise Error(
+                "iceberg: compressed theta sketch with "
+                + String(pre)
+                + " preamble longs (1 or 2 expected)"
+            )
+        if entry_bits < 1 or entry_bits > 64:
+            raise Error(
+                "iceberg: compressed theta sketch with "
+                + String(entry_bits)
+                + "-bit entries"
+            )
+        if count_bytes < 1 or count_bytes > 4:
+            raise Error(
+                "iceberg: compressed theta sketch with a "
+                + String(count_bytes)
+                + "-byte entry count"
+            )
+        var at = 8 * pre
+        if len(data) < at + count_bytes:
+            raise Error("iceberg: truncated compressed theta sketch preamble")
+        var theta = MAX_THETA
+        if pre == 2:
+            theta = _le64(data, 8)
+        var count = 0
+        for k in range(count_bytes):
+            count |= Int(data[at + k]) << (8 * k)
+        at += count_bytes
+        var packed_bytes = (count * entry_bits + 7) // 8
+        if len(data) < at + packed_bytes:
+            raise Error(
+                "iceberg: compressed theta sketch claims "
+                + String(count)
+                + " hashes but holds "
+                + String((len(data) - at) * 8 // entry_bits)
+            )
+        var entries = List[UInt64](capacity=count)
+        var bit = at * 8
+        var previous: UInt64 = 0
+        for _ in range(count):
+            var delta: UInt64 = 0
+            var remaining = entry_bits
+            while remaining > 0:
+                var offset = bit & 7
+                var avail = 8 - offset
+                var take = min(avail, remaining)
+                var chunk = (UInt64(data[bit >> 3]) >> UInt64(avail - take)) & (
+                    (UInt64(1) << UInt64(take)) - 1
+                )
+                delta = (delta << UInt64(take)) | chunk
+                bit += take
+                remaining -= take
+            previous += delta
+            entries.append(previous)
+        return Self(False, theta, sh, entries^, True)
 
     def write_to(self, mut writer: Some[Writer]):
         writer.write(

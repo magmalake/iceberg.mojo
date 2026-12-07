@@ -70,6 +70,7 @@ from ..metadata_log import (
     trim_metadata_log,
 )
 from ..schema import Schema
+from ..stats import with_statistics, write_table_stats
 from ..transforms import PartitionSpec
 from ..types import (
     P_BINARY,
@@ -1283,6 +1284,54 @@ struct GlueCatalog(Movable):
             )
             if done:
                 return done.take()
+            attempt += 1
+            if attempt > retries:
+                raise self._conflict_error(namespace, name, attempt)
+
+    def compute_table_stats(
+        mut self,
+        namespace: String,
+        name: String,
+        columns: List[String] = List[String](),
+        retries: Int = 4,
+    ) raises -> Table:
+        """Sketch `columns` (every top-level primitive column when empty) over
+        the current snapshot, write the Puffin statistics file into the
+        table's location and commit it as that snapshot's statistics
+        (`set-statistics`) through the same swap.
+
+        A `ConcurrentModificationException` deletes both files, reloads and
+        sketches whatever snapshot is current then. An unknown outcome keeps
+        them, because the table may point at them now. See `iceberg.stats`;
+        `Table.column_ndv` reads the estimates back.
+        """
+        var attempt = 0
+        while True:
+            var glue = self.get_glue_table(namespace, name)
+            var loaded = self._table_of(glue, namespace, name)
+            var stats = write_table_stats(loaded.io, loaded.metadata, columns)
+            var done: Optional[Table]
+            try:
+                done = self._commit(
+                    namespace,
+                    name,
+                    glue,
+                    loaded,
+                    with_statistics(loaded.metadata, stats),
+                )
+            except e:
+                if "CommitStateUnknown" not in String(e):
+                    try:
+                        loaded.io.delete(stats.statistics_path)
+                    except:
+                        pass
+                raise e
+            if done:
+                return done.take()
+            try:
+                loaded.io.delete(stats.statistics_path)
+            except:
+                pass
             attempt += 1
             if attempt > retries:
                 raise self._conflict_error(namespace, name, attempt)

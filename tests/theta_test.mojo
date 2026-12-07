@@ -185,10 +185,10 @@ def test_deserialize_round_trip_and_java_forms() raises:
 
 def test_deserialize_refuses_what_it_cannot_read() raises:
     var b = _longs(0, 100).compact().serialize()
-    var v4 = b.copy()
-    v4[1] = 4
-    with assert_raises(contains="serial version 4"):
-        _ = CompactThetaSketch.deserialize(Span(v4))
+    var v2 = b.copy()
+    v2[1] = 2
+    with assert_raises(contains="serial version 2"):
+        _ = CompactThetaSketch.deserialize(Span(v2))
     var seeded = b.copy()
     seeded[6] = 0
     with assert_raises(contains="seed hash"):

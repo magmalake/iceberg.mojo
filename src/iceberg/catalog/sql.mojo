@@ -86,6 +86,7 @@ from ..manage_snapshots import (
 from ..manifest import DataFile
 from ..metadata import MAIN_BRANCH
 from ..schema import Schema
+from ..stats import with_statistics, write_table_stats
 from ..transforms import PartitionSpec
 from ..update_schema import UpdateSchema, prepare_schema_update
 from ..update_spec import UpdateSpec, prepare_spec_update
@@ -1085,6 +1086,69 @@ struct SqlCatalog(Movable):
                 return out^
             try:
                 self.io.delete(new_path)
+            except:
+                pass
+            attempt += 1
+            if attempt > retries:
+                raise Error(
+                    "iceberg: commit failed — table has been updated by"
+                    " another process: "
+                    + namespace
+                    + "."
+                    + name
+                )
+            loaded = self.load_table(namespace, name)
+
+    def compute_table_stats(
+        mut self,
+        namespace: String,
+        name: String,
+        columns: List[String] = List[String](),
+        retries: Int = 4,
+    ) raises -> Table:
+        """Sketch `columns` (every top-level primitive column when empty) over
+        the current snapshot, write the Puffin statistics file into the
+        table's location and commit it as that snapshot's statistics
+        (`set-statistics`): a new metadata file and the guarded swap.
+
+        A swap that finds the pointer moved deletes both files, reloads and
+        sketches whatever snapshot is current then. See `iceberg.stats`;
+        `Table.column_ndv` reads the estimates back.
+        """
+        var loaded = self.load_table(namespace, name)
+        var attempt = 0
+        while True:
+            var stats = write_table_stats(loaded.io, loaded.metadata, columns)
+            var metadata = with_statistics(loaded.metadata, stats)
+            var version = next_metadata_version(metadata)
+            var new_path = join_path(
+                dirname(loaded.metadata_location), metadata_file_name(version)
+            )
+            var forgotten = trim_metadata_log(metadata)
+            try:
+                self.io.write_new(new_path, metadata.to_json().as_bytes())
+            except e:
+                try:
+                    loaded.io.delete(stats.statistics_path)
+                except:
+                    pass
+                raise e
+            if self._guarded_swap(
+                namespace, name, loaded.metadata_location, new_path
+            ):
+                if len(forgotten) > 0 and delete_after_commit(metadata):
+                    _ = delete_metadata_files(self.io, forgotten)
+                var out = loaded.copy()
+                out.metadata = metadata^
+                out.metadata.metadata_file_location = new_path
+                out.metadata_location = new_path
+                return out^
+            try:
+                self.io.delete(new_path)
+            except:
+                pass
+            try:
+                loaded.io.delete(stats.statistics_path)
             except:
                 pass
             attempt += 1
