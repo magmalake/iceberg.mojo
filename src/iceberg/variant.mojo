@@ -46,7 +46,7 @@ from parquet.arrow import (
     at_timestamp,
     bit_set,
 )
-from parquet.variant import VARIANT_EXTENSION, variant_from_json
+from parquet.variant import VARIANT_EXTENSION, Variant, variant_from_json
 from parquet.variant_arrow import (
     child_named,
     variant_bytes_at,
@@ -490,3 +490,45 @@ def parse_variant_shredding(text: String) raises -> VariantShredding:
     if p.pos != len(p.text):
         raise p.fail("trailing characters")
     return out^
+
+
+# ── manifest bounds ─────────────────────────────────────────────────────────
+def _le_at(raw: List[UInt8], at: Int, width: Int) raises -> Int:
+    if at + width > len(raw):
+        raise Error("iceberg: a variant bound is cut short")
+    var v = 0
+    for k in range(width):
+        v |= Int(raw[at + k]) << (8 * k)
+    return v
+
+
+def split_variant_bound(
+    raw: List[UInt8],
+) raises -> Tuple[List[UInt8], List[UInt8]]:
+    """A variant column's `lower_bounds` or `upper_bounds` entry — the
+    metadata of its normalized paths followed by an object of their bounds,
+    as the spec serializes them — split into `(metadata, value)`."""
+    if len(raw) < 1 or (raw[0] & 0x0F) != 1:
+        raise Error("iceberg: a variant bound does not start with metadata")
+    var width = Int((raw[0] >> 6) & 3) + 1
+    var n = _le_at(raw, 1, width)
+    var size = (
+        1 + width + (n + 1) * width + _le_at(raw, 1 + width + n * width, width)
+    )
+    if size > len(raw):
+        raise Error("iceberg: a variant bound is cut short")
+    var m = List[UInt8](capacity=size)
+    var v = List[UInt8](capacity=len(raw) - size)
+    for k in range(len(raw)):
+        if k < size:
+            m.append(raw[k])
+        else:
+            v.append(raw[k])
+    return (m^, v^)
+
+
+def variant_bound_json(raw: List[UInt8]) raises -> String:
+    """A variant column's manifest bound as JSON: an object from normalized
+    path (`$['a']['b']`, `$` for the root) to that path's bound."""
+    var pair = split_variant_bound(raw)
+    return Variant(Span(pair[0]), Span(pair[1])).to_json()

@@ -14,7 +14,7 @@ them: our filesystem layout names metadata `<V>-<uuid>.metadata.json`, which
 a Hadoop catalog does not look for. Java and DataSketches classes are reached
 over py4j; DataSketches is the copy Iceberg ships (shaded) in its runtime jar.
 
-Four checks. Each one prints what it compared:
+Five checks. Each one prints what it compared:
 
 1. **Our statistics, read by Java.** `theta-tool table` wrote `db.typed`
    (thirteen column types, 20,000 rows, one column in estimation mode) and
@@ -36,14 +36,27 @@ Four checks. Each one prints what it compared:
    `theta-tool read` must re-serialize each of Spark's sketches unchanged,
    except for the unused `p` field (see `masked`).
 3. **Our variants, read by Spark.** `tools/write_tables.mojo` wrote the
-   `var` tables: plain, with a deletion vector, copy-on-write, and with `v`
-   shredded. Spark must read every cell as the JSON it was written from,
-   for variants at the top level, in a struct and as list elements.
-   `try_variant_get` must find `v.a`.
+   `var` tables: plain, with a deletion vector, copy-on-write, with `v`
+   shredded, with the variants in the struct and the list shredded
+   (`nested_v3`), and with every variant shredded to the shape inferred
+   from the data (`infer_v3`). Spark must read every cell as the JSON it
+   was written from, for variants at the top level, in a struct and as
+   list elements. `try_variant_get` must find `v.a`.
 4. **Spark's variants, read by us.** Spark writes v3 tables with the same
    columns, once unshredded and once with `write.parquet.shred-variants`
    (rows it can infer a shape from), and deletes a row with a deletion
    vector. The Mojo CLI must read what Spark reads.
+5. **Inferred shapes and per-path bounds, ours against Spark's.** Spark
+   writes `infer_v3`'s rows with `write.parquet.shred-variants`, in the same
+   two commits. File by file, the `typed_value` columns of the top-level
+   `v` must be the same as ours, and the bounds the manifests hold for `v`
+   are compared path by path (byte for byte where the paths are the same),
+   and ours must hold for every value of the file. Then Java's
+   `InclusiveMetricsEvaluator` runs `extract(v, path, type)` predicates on
+   both tables' files: it must keep every file holding a matching row, and
+   prune no more than on Spark's table. Iceberg 1.12 cannot evaluate them
+   on any table yet (it reads the bounds as big-endian buffers and refuses
+   them), so for now that step prints a note.
 
 With `--fixtures <dir>`, the script also writes the two small Spark tables
 that tests/iceberg_test.mojo reads (see `make_fixtures`).
@@ -61,6 +74,9 @@ sys.path[:0] = [os.path.join(_home, "python")] + glob.glob(
     os.path.join(_home, "python", "lib", "py4j-*-src.zip"))
 
 from pyspark.sql import SparkSession  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from variant_bounds import bounds_hold, decode_bound  # noqa: E402
 
 FAILURES = []
 TYPED_COLUMNS = ["id", "n", "s", "d", "x", "f", "dec", "b", "ts", "bin", "u",
@@ -391,10 +407,16 @@ def want_rows(rows, deleted=()):
 def variant_ours_to_spark(spark, ours_wh):
     """Check 3."""
     print("\n== variant: our tables, read by Spark")
-    with open(os.path.join(ours_wh, "var", "rows.json")) as fh:
-        rows = json.load(fh)
-    for name, deleted in (("plain_v3", ()), ("mor_v3", (1, 6)),
-                          ("cow_v3", (1, 6)), ("shred_v3", ())):
+    sets = {}
+    for f in ("rows.json", "infer_rows.json"):
+        with open(os.path.join(ours_wh, "var", f)) as fh:
+            sets[f] = json.load(fh)
+    for name, deleted, rows_file in (
+            ("plain_v3", (), "rows.json"), ("mor_v3", (1, 6), "rows.json"),
+            ("cow_v3", (1, 6), "rows.json"), ("shred_v3", (), "rows.json"),
+            ("nested_v3", (), "rows.json"),
+            ("infer_v3", (), "infer_rows.json")):
+        rows = sets[rows_file]
         meta = latest_metadata(os.path.join(ours_wh, "var", name))
         df = spark.read.format("iceberg").load(meta)
         types = {f.name: f.dataType.simpleString() for f in df.schema.fields}
@@ -457,7 +479,7 @@ def shred_rows(rows):
     return out
 
 
-def write_spark_variant(spark, table, rows, shred):
+def write_spark_variant(spark, table, rows, shred, delete=True):
     spark.sql("DROP TABLE IF EXISTS %s" % table)
     spark.sql(
         "CREATE TABLE %s (id bigint, v variant, s struct<inner: variant, "
@@ -485,7 +507,8 @@ def write_spark_variant(spark, table, rows, shred):
         # shape from all five rows.
         spark.sql("INSERT INTO %s SELECT /*+ COALESCE(1) */ * FROM (%s)"
                   % (table, " UNION ALL ".join(vals)))
-    spark.sql("DELETE FROM %s WHERE id = 3" % table)
+    if delete:
+        spark.sql("DELETE FROM %s WHERE id = 3" % table)
 
 
 def variant_spark_to_ours(spark, java, ours_wh, work, mojo_cli):
@@ -531,6 +554,144 @@ def variant_spark_to_ours(spark, java, ours_wh, work, mojo_cli):
             ours[r["id"]] = (r["v"], s, r["l"])
         compare_rows("Spark sv.%s read by us" % name, ours,
                      {i: v for i, v in theirs.items()})
+
+
+def _file_view(java, table_dir):
+    """{frozenset of ids: (v's typed columns, decoded v bounds, raw bounds,
+    location)} for each data file of a table, from Java's scan planning."""
+    import pyarrow.parquet as pq
+
+    t = java.load(table_dir)
+    out = {}
+    it = t.newScan().includeColumnStats().planFiles().iterator()
+    while it.hasNext():
+        f = it.next().file()
+        path = f.location().replace("file:", "", 1)
+        pf = pq.ParquetFile(path)
+        ids = frozenset(pf.read(columns=["id"]).column("id").to_pylist())
+        typed = set()
+        for k in range(len(pf.schema)):
+            c = pf.schema.column(k)
+            if c.path.startswith("v.typed_value"):
+                typed.add((c.path, c.physical_type, str(c.logical_type)))
+        raw = {}
+        for side, m in (("lower", f.lowerBounds()), ("upper", f.upperBounds())):
+            if m is not None and m.containsKey(2):
+                raw[side] = bytes(java.jvm.org.apache.iceberg.util.ByteBuffers
+                                  .toByteArray(m.get(2)))
+        dec = {side: decode_bound(b)[0] for side, b in raw.items()}
+        out[ids] = (typed, dec, raw, f.location())
+    return t, out
+
+
+# Java predicates on `v`, as (path, Iceberg type, operator, literal, a
+# Python test of one row's value at that path).
+PRUNE_CASES = [
+    ("$.a", "long", "greaterThan", 1000, lambda x: x > 1000),
+    ("$.a", "long", "lessThan", 0, lambda x: x < 0),
+    ("$.b", "string", "equal", "y", lambda x: x == "y"),
+    ("$.c.d", "double", "lessThan", -100.0, lambda x: x < -100.0),
+    ("$.c.d", "double", "greaterThan", 100.0, lambda x: x > 100.0),
+]
+
+
+def _at_path(v, path):
+    for name in path[2:].split("."):
+        if not isinstance(v, dict) or name not in v:
+            return None
+        v = v[name]
+    return v
+
+
+def variant_inference_vs_spark(spark, java, ours_wh, work):
+    """Check 5."""
+    print("\n== variant: inferred shapes and bounds, ours against Spark's")
+    with open(os.path.join(ours_wh, "var", "infer_rows.json")) as fh:
+        rows = json.load(fh)
+    check([r["v"] for r in rows] == [None if t is None else json.loads(t)
+                                    for t in SHRED_V],
+          "infer_rows.json holds SHRED_V")
+    rows = [dict(r, v_text=t) for r, t in zip(rows, SHRED_V)]
+    spark.sql("CREATE NAMESPACE IF NOT EXISTS h.sv")
+    write_spark_variant(spark, "h.sv.infer", rows, True, delete=False)
+    by_id = {r["id"]: r for r in rows}
+    ours_t, ours = _file_view(
+        java, latest_metadata(os.path.join(ours_wh, "var", "infer_v3")))
+    theirs_t, theirs = _file_view(
+        java, os.path.join(work, "spark-wh", "sv", "infer"))
+    check(set(ours) == set(theirs), "the same rows in the same files: %s, %s"
+          % (sorted(map(sorted, ours)), sorted(map(sorted, theirs))))
+    for ids in sorted(set(ours) & set(theirs), key=min):
+        label = "file of ids %s" % sorted(ids)
+        o_typed, o_dec, o_raw, _ = ours[ids]
+        t_typed, t_dec, t_raw, _ = theirs[ids]
+        o_phys = {(p, ph) for p, ph, _ in o_typed}
+        t_phys = {(p, ph) for p, ph, _ in t_typed}
+        check(o_phys == t_phys, "%s: v's typed columns as Spark's: %s"
+              % (label, sorted(p for p, _ in o_phys) if o_phys == t_phys
+                 else (sorted(o_phys ^ t_phys))))
+        if o_typed != t_typed and o_phys == t_phys:
+            print("note %s: logical annotations differ: %s" % (
+                label, sorted(o_typed ^ t_typed)))
+        values = [by_id[i]["v"] for i in ids]
+        for side in ("lower", "upper"):
+            o = o_dec.get(side, {})
+            t = t_dec.get(side, {})
+            common = set(o) & set(t)
+            check(all(o[k] == t[k] for k in common),
+                  "%s: %s bounds equal on %s%s" % (
+                      label, side, sorted(common),
+                      "" if all(o[k] == t[k] for k in common) else
+                      ": ours %r, Spark's %r" % (
+                          {k: o[k] for k in common}, {k: t[k] for k in common})))
+            if set(o) != set(t):
+                print("note %s: %s bounds only in ours %s, only in Spark's %s"
+                      % (label, side, sorted(set(o) - set(t)),
+                         sorted(set(t) - set(o))))
+            if set(o) == set(t) and side in o_raw and side in t_raw:
+                check(o_raw[side] == t_raw[side],
+                      "%s: %s bound bytes identical to Spark's" % (label, side))
+        bad = bounds_hold(o_dec.get("lower", {}), o_dec.get("upper", {}),
+                          values)
+        check(not bad, "%s: our bounds hold for every value%s"
+              % (label, "" if not bad else ": %s" % bad[:3]))
+
+    # Java evaluates our bounds, and prunes as it does on Spark's.
+    E = java.iceberg.expressions.Expressions
+    evaluator = java.iceberg.expressions.InclusiveMetricsEvaluator
+    for path, typ, op, lit, match in PRUNE_CASES:
+        want = {i for i, r in by_id.items()
+                if isinstance(r["v"], dict)
+                and _at_path(r["v"], path) is not None
+                and not isinstance(_at_path(r["v"], path), (dict, list, bool))
+                and match(_at_path(r["v"], path))}
+        planned = []
+        try:
+            for t in (ours_t, theirs_t):
+                expr = getattr(E, op)(E.extract("v", path, typ), lit)
+                ev = evaluator(t.schema(), expr)
+                it = t.newScan().includeColumnStats().planFiles().iterator()
+                kept = set()
+                while it.hasNext():
+                    f = it.next().file()
+                    if ev.eval(f):
+                        kept.add(f.location())
+                planned.append(kept)
+        except Exception as e:  # noqa: BLE001 - Py4J wraps Java's error
+            print("note Java cannot evaluate extract(v, '%s', %s) on file "
+                  "metrics: %s" % (path, typ, str(e).splitlines()[0][:160]))
+            continue
+        ours_kept = {ids for ids, view in ours.items()
+                     if view[3] in planned[0]}
+        theirs_kept = {ids for ids, view in theirs.items()
+                       if view[3] in planned[1]}
+        missed = [sorted(ids) for ids in ours if ids & want
+                  and ids not in ours_kept]
+        check(not missed and ours_kept <= theirs_kept,
+              "Java plans extract(v, '%s', %s) %s %r on ours: keeps %d of %d "
+              "files (rows %s match; missed %s), Spark's: keeps %d"
+              % (path, typ, op, lit, len(ours_kept), len(ours), sorted(want),
+                 missed, len(theirs_kept)))
 
 
 # ── committed fixtures ──────────────────────────────────────────────────────
@@ -660,6 +821,7 @@ def main():
         lambda: theta_spark_to_ours(java, work, theta_tool),
         lambda: variant_ours_to_spark(spark, ours_wh),
         lambda: variant_spark_to_ours(spark, java, ours_wh, work, mojo_cli),
+        lambda: variant_inference_vs_spark(spark, java, ours_wh, work),
     ]
     if "--fixtures" in sys.argv:
         out = os.path.abspath(arg("--fixtures"))

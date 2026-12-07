@@ -1256,8 +1256,45 @@ comptime VARIANT_ROWS = String(
 null cell; a `null` inside an object or array is a variant null."""
 
 
+comptime INFER_ROWS = String(
+    "["
+    '{"id":0,"v":{"a":1,"b":"x","c":{"d":1.5e0},"tags":["p","q"]},'
+    '"s":{"inner":{"k":0,"t":"w0"},"n":0},"l":[{"x":0},{"x":10}]},'
+    '{"id":1,"v":{"a":300,"b":"y","c":{"d":-2.25e0,"e":null},"tags":[]},'
+    '"s":{"inner":{"k":1,"t":"w1"},"n":1},"l":[{"x":1}]},'
+    '{"id":2,"v":{"a":70000,"b":"","c":{},"tags":["r"],"m":1},'
+    '"s":{"inner":{"k":2},"n":2},"l":null},'
+    '{"id":3,"v":{"a":5000000000,"b":"z","m":"mixed"},'
+    '"s":{"inner":{"k":-3,"t":"w3"},"n":3},"l":[{"x":3},{"x":-3}]},'
+    '{"id":4,"v":null,"s":null,"l":[{"x":4}]},'
+    '{"id":5,"v":{"a":null,"b":"w","c":{"d":0e0},"tags":[null,"s"]},'
+    '"s":{"inner":{"k":5,"t":"w5"},"n":5},"l":[]},'
+    '{"id":6,"v":{"b":"only b","tags":["t"],"m":[1,2]},'
+    '"s":{"inner":{"k":6,"t":"w6"},"n":null},"l":[{"x":6}]},'
+    '{"id":7,"v":{"a":-1,"b":"\\u00e9 \\"q\\"","c":{"d":1e300},'
+    '"tags":["u","v","w"],"z":{"deep":[{"k":1}]}},'
+    '"s":{"inner":{"k":7,"t":"w7"},"n":7},"l":[{"x":7},{"x":70}]},'
+    '{"id":8,"v":{"a":2,"b":"a string longer than sixty-four bytes, so not'
+    ' a short string in the encoding","c":{"d":3.5e0}},'
+    '"s":{"inner":{"k":8,"t":"w8"},"n":8},"l":[{"x":8}]},'
+    '{"id":9,"v":{},"s":{"inner":{"k":9,"t":"w9"},"n":9},"l":[{"x":9}]}'
+    "]"
+)
+"""The rows of `var.infer_v3`: the top-level `v` holds the objects
+tools/spark_oracle/spark_oracle.py has Spark shred (`SHRED_V`), so that the
+shapes inferred and the bounds written can be compared file by file; `s` and
+`l` hold variants of one shape each, which only we shred (Java infers the top
+level alone)."""
+
+
 def variant_batch(schema: Schema, start: Int, n: Int) raises -> RecordBatch:
-    var doc = parse_json(VARIANT_ROWS)
+    return variant_batch_of(schema, VARIANT_ROWS, start, n)
+
+
+def variant_batch_of(
+    schema: Schema, rows: String, start: Int, n: Int
+) raises -> RecordBatch:
+    var doc = parse_json(rows)
     var ids = ColumnBuilder.of(schema, 1)
     var v = NestedBuilder.of(schema, 2)
     var s = NestedBuilder.of(schema, 3)
@@ -1276,7 +1313,11 @@ def write_variant_tables(catalog: FilesystemCatalog, warehouse: String) raises:
     struct and as a list element. `plain_v3` is appended to twice;
     `mor_v3` and `cow_v3` then lose ids 1 and 6 by a deletion vector and by
     a copy-on-write rewrite. `shred_v3` is `plain_v3` with the top-level
-    `v` written shredded (`write.parquet.variant-shredding.v`)."""
+    `v` written shredded (`write.parquet.variant-shredding.v`), and
+    `nested_v3` with the variants in the struct and the list shredded by
+    their dotted names (`s.inner`, `l.element`). `infer_v3` holds
+    `INFER_ROWS`, every variant shredded to the shape inferred from it
+    (`write.parquet.shred-variants`)."""
     var schema = Schema.parse(VARIANT_SCHEMA_JSON)
     var io = FileIO.local()
     io.write_all(
@@ -1288,14 +1329,31 @@ def write_variant_tables(catalog: FilesystemCatalog, warehouse: String) raises:
         String("mor_v3"),
         String("cow_v3"),
         String("shred_v3"),
+        String("nested_v3"),
+        String("infer_v3"),
     ]
+    io.write_all(
+        join_path(join_path(warehouse, "var"), "infer_rows.json"),
+        INFER_ROWS.as_bytes(),
+    )
     for k in range(len(names)):
         var props = Dict[String, String]()
+        var rows = VARIANT_ROWS
         if names[k] == "shred_v3":
             props[String("write.parquet.variant-shredding.v")] = String(
                 "struct<a: long, ok: boolean, tags: list<string>,"
                 " nested: struct<deep: string>>"
             )
+        elif names[k] == "nested_v3":
+            props[String("write.parquet.variant-shredding.s.inner")] = String(
+                "long"
+            )
+            props[String("write.parquet.variant-shredding.l.element")] = String(
+                "struct<x: long, y: list<long>>"
+            )
+        elif names[k] == "infer_v3":
+            props[String("write.parquet.shred-variants")] = String("true")
+            rows = INFER_ROWS
         var table = catalog.create_table(
             String("var"),
             names[k],
@@ -1306,7 +1364,7 @@ def write_variant_tables(catalog: FilesystemCatalog, warehouse: String) raises:
         )
         for b in range(2):
             var batches = List[RecordBatch]()
-            batches.append(variant_batch(schema, b * 5, 5))
+            batches.append(variant_batch_of(schema, rows, b * 5, 5))
             var tx = table.new_append()
             tx.add_batches(batches)
             _ = tx.commit()

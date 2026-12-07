@@ -12,13 +12,18 @@ that refusal so a PyIceberg that learns the type is noticed.
    namespace from `var/rows.json`: a variant at the top level, inside a
    struct and as a list element, appended twice (`plain_v3`), then with two
    rows deleted by a deletion vector (`mor_v3`) and by a copy-on-write
-   rewrite (`cow_v3`), and with the top-level variant written shredded
-   (`shred_v3`). DuckDB's `iceberg_scan` must read every cell as the
-   JSON it was written from, null cells and variant nulls included. Each data
-   file is also read with DuckDB's Parquet reader, and its schema must carry
-   the `VARIANT` annotation on the group that holds the field id, with
-   `metadata` and `value` having none. fastavro reads the manifests: value
-   and null counts for each variant column, and no bounds.
+   rewrite (`cow_v3`), with the top-level variant written shredded
+   (`shred_v3`), with the variants in the struct and the list shredded
+   (`nested_v3`), and from `var/infer_rows.json` with every variant
+   shredded to the shape inferred from the data (`infer_v3`). DuckDB's
+   `iceberg_scan` must read every cell as the JSON it was written from, null
+   cells and variant nulls included. Each data file is also read with
+   DuckDB's Parquet reader, and its schema must carry the `VARIANT`
+   annotation on the group that holds the field id, with `metadata` and
+   `value` having none, and `typed_value` columns exactly under the variants
+   that were shredded. fastavro reads the manifests: value and null counts
+   for each variant column; no bounds for an unshredded one, and for a
+   shredded one per-path bounds that hold for every value in the file.
 
 2. **DuckDB's, read by us.** DuckDB creates a v3 table with a variant column
    in the REST catalog mock (`tests/rest_server.py`), inserts the top-level
@@ -39,6 +44,8 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from variant_bounds import bounds_hold, decode_bound  # noqa: E402
 
 
 class Failure(Exception):
@@ -121,14 +128,48 @@ def pyiceberg_refuses(meta_path):
     return None
 
 
+# Which variant columns each table writes shredded, by Parquet path prefix,
+# and the paths that must have a typed column.
+SHREDDED = {
+    "shred_v3": (("v.",), ["v.typed_value.a.typed_value"]),
+    "nested_v3": (("s.inner.", "l.list.element."),
+                  ["s.inner.typed_value",
+                   "l.list.element.typed_value.x.typed_value"]),
+    "infer_v3": (("v.", "s.inner.", "l.list.element."),
+                 ["v.typed_value.b.typed_value",
+                  "s.inner.typed_value.k.typed_value",
+                  "l.list.element.typed_value.x.typed_value"]),
+}
+
+
+def _values_of(rows, ids, fid):
+    """The JSON values variant field `fid` holds in rows `ids`."""
+    out = []
+    for i in ids:
+        r = rows[i]
+        if fid == 2:
+            out.append(r["v"])
+        elif fid == 4:
+            out.append(None if r["s"] is None else r["s"]["inner"])
+        else:
+            out.extend(r["l"] or [])
+    return out
+
+
 def verify_ours(warehouse, con):
     """Direction 1: the `var` tables, read by DuckDB."""
     ns = os.path.join(warehouse, "var")
-    with open(os.path.join(ns, "rows.json")) as fh:
-        rows = {r["id"]: r for r in json.load(fh)}
+    sets = {}
+    for f in ("rows.json", "infer_rows.json"):
+        with open(os.path.join(ns, f)) as fh:
+            sets[f] = {r["id"]: r for r in json.load(fh)}
     report = []
-    for name, deleted in (("plain_v3", ()), ("mor_v3", (1, 6)), ("cow_v3", (1, 6)),
-                          ("shred_v3", ())):
+    for name, deleted, rows_file in (
+            ("plain_v3", (), "rows.json"), ("mor_v3", (1, 6), "rows.json"),
+            ("cow_v3", (1, 6), "rows.json"), ("shred_v3", (), "rows.json"),
+            ("nested_v3", (), "rows.json"),
+            ("infer_v3", (), "infer_rows.json")):
+        rows = sets[rows_file]
         meta = latest_metadata(os.path.join(ns, name))
         want = {i: r for i, r in rows.items() if i not in deleted}
 
@@ -167,6 +208,8 @@ def verify_ours(warehouse, con):
 
         files = _live_data_files(meta)
         check(len(files) > 0, "var.%s: no data files" % name)
+        prefixes, must = SHREDDED.get(name, ((), []))
+        file_ids = {}
         for df in files:
             path = df["file_path"].replace("file://", "")
             text = str(pq.ParquetFile(path).schema)
@@ -175,12 +218,15 @@ def verify_ours(warehouse, con):
                   % (name, path, text))
             check("required binary field_id=-1 metadata" in text,
                   "var.%s: metadata must be required binary with no id" % name)
+            tv = [c.path for c in pq.ParquetFile(path).schema
+                  if "typed_value" in c.path]
+            check(all(p.startswith(prefixes) for p in tv),
+                  "var.%s: typed_value columns %s outside %s"
+                  % (name, tv, prefixes))
+            for m in must:
+                check(any(p.startswith(m) for p in tv),
+                      "var.%s: no %s among %s" % (name, m, tv))
             if name == "shred_v3":
-                # `v` shredded, the variants in `s` and `l` not.
-                tv = [c.path for c in pq.ParquetFile(path).schema
-                      if "typed_value" in c.path]
-                check(len(tv) > 0 and all(p.startswith("v.") for p in tv),
-                      "var.%s: typed_value columns %s" % (name, tv))
                 v = pq.read_table(path, columns=["id", "v"])
                 typed = v.column("v").combine_chunks().field("typed_value")
                 a = typed.field("a").field("typed_value")
@@ -193,17 +239,19 @@ def verify_ours(warehouse, con):
                 check(got_a == want_a,
                       "var.%s: v.typed_value.a holds %s, expected %s"
                       % (name, got_a, want_a))
-            else:
-                check("typed_value" not in text,
-                      "var.%s: written shredded" % name)
+            ids = []
             for i, vj, vnull in con.execute(
                 "SELECT id, v::JSON, v IS NULL FROM read_parquet(?)", [path]
             ).fetchall():
+                ids.append(i)
                 check(same(_cell(vj, vnull), rows[i]["v"]),
                       "var.%s parquet id %d: %r" % (name, i, vj))
+            file_ids[df["file_path"]] = ids
 
-        # Metrics: counts for each variant column, never bounds.
+        # Metrics: counts for each variant column; bounds only for a
+        # shredded one, and then they hold for every value of the file.
         values = nulls = 0
+        bounded = []
         for df in files:
             vc = _counts(df, "value_counts")
             nc = _counts(df, "null_value_counts")
@@ -212,11 +260,25 @@ def verify_ours(warehouse, con):
                       "var.%s: no counts for variant field %d" % (name, fid))
             values += vc[2]
             nulls += nc[2]
-            for key in ("lower_bounds", "upper_bounds"):
-                ids = _counts(df, key)
-                for fid in (2, 4, 7):
-                    check(fid not in ids,
-                          "var.%s: %s for variant field %d" % (name, key, fid))
+            lowers = _counts(df, "lower_bounds")
+            uppers = _counts(df, "upper_bounds")
+            for fid in (2, 4, 7):
+                if name not in SHREDDED:
+                    check(fid not in lowers and fid not in uppers,
+                          "var.%s: bounds for unshredded field %d" % (name, fid))
+                    continue
+                if fid not in lowers:
+                    continue
+                lo, lo_sorted = decode_bound(lowers[fid])
+                hi, _ = decode_bound(uppers[fid])
+                check(lo_sorted and set(hi) <= set(lo),
+                      "var.%s: bound metadata of field %d" % (name, fid))
+                bad = bounds_hold(lo, hi, _values_of(
+                    rows, file_ids[df["file_path"]], fid))
+                check(not bad, "var.%s field %d: %s" % (name, fid, bad[:3]))
+                bounded.append((fid, sorted(lo)))
+        if name in ("shred_v3", "nested_v3", "infer_v3"):
+            check(bounded, "var.%s: no variant bounds at all" % name)
         live = len(want)
         if name == "mor_v3":
             live = len(rows)  # a deletion vector leaves the files as they are
@@ -232,9 +294,10 @@ def verify_ours(warehouse, con):
         refusal = pyiceberg_refuses(meta)
         report.append({"name": "var." + name, "rows": len(want),
                        "data_files": len(files),
+                       "bounded_paths": bounded,
                        "pyiceberg_0_11_1": refusal or "read it"})
-        print("ok   var.%s (DuckDB iceberg_scan and read_parquet; "
-              "PyIceberg: %s)" % (name, refusal or "read it"))
+        print("ok   var.%s (DuckDB iceberg_scan and read_parquet; bounds %s; "
+              "PyIceberg: %s)" % (name, bounded or "none", refusal or "read it"))
     return report
 
 
