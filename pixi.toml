@@ -196,7 +196,7 @@ avro-mojo = { git = "https://github.com/magmalake/avro.mojo", rev = "61ec62b368a
 hashes-mojo = { git = "https://github.com/magmalake/hashes.mojo", rev = "0563a829a67e9b88b4205c7a6b653dff6b15cb02" }
 lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "3a055646ad0b204f2c2e6cc9f5a9add217996bf1" }
 objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "b13e1538651c9051ca26f0240ea0841add67ac7d" }
-arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "7e8bc3d59553094935046abb0ff18b1235e61416" }
+arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "bf3810d9369bf6cd712962d3f58743e11a3b7bc6" }
 # iceberg reads and writes ZSTD, so it wants the full codec set. This is the
 # tin in parquet.mojo's full/ subdirectory; it pulls parquet-mojo with it.
 parquet-full-mojo = { git = "https://github.com/magmalake/parquet.mojo", rev = "79c8036c624f0687f49a15992c3abcd3babae963", subdirectory = "full" }
@@ -216,7 +216,7 @@ avro-mojo = { git = "https://github.com/magmalake/avro.mojo", rev = "61ec62b368a
 hashes-mojo = { git = "https://github.com/magmalake/hashes.mojo", rev = "0563a829a67e9b88b4205c7a6b653dff6b15cb02" }
 lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "3a055646ad0b204f2c2e6cc9f5a9add217996bf1" }
 objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "b13e1538651c9051ca26f0240ea0841add67ac7d" }
-arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "7e8bc3d59553094935046abb0ff18b1235e61416" }
+arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "bf3810d9369bf6cd712962d3f58743e11a3b7bc6" }
 # iceberg reads and writes ZSTD, so it wants the full codec set. This is the
 # tin in parquet.mojo's full/ subdirectory; it pulls parquet-mojo with it.
 parquet-full-mojo = { git = "https://github.com/magmalake/parquet.mojo", rev = "79c8036c624f0687f49a15992c3abcd3babae963", subdirectory = "full" }
