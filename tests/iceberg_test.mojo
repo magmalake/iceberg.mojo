@@ -16450,3 +16450,191 @@ def test_spark_theta_statistics_decode_to_sparks_estimates() raises:
         assert_equal(Int64(c.theta), want.req_int(w, "theta"), name)
         var est = Float64(want.req_string(w, "estimate"))
         assert_true(abs(c.estimate() - est) <= est * 1e-12, name)
+
+
+# ── Table statistics through the SQL and Glue catalogs (#120) ─────────────
+
+
+def _sql_catalog_compute_table_stats_on(backend: String) raises:
+    """`set-statistics` through the guarded swap: the entry lands in the
+    metadata the catalog row names, `column_ndv` reads it back, a later
+    snapshot gets its own, and recomputing one replaces it."""
+    var cat = fresh_sql_catalog("stats", backend)
+    cat.create_namespace("db")
+    var schema = Schema.parse(WRITE_SCHEMA)
+    var created = cat.create_table("db", "t", schema)
+    with assert_raises(contains="no snapshot"):
+        _ = cat.compute_table_stats("db", "t")
+    assert_equal(
+        cat.load_table("db", "t").metadata_location,
+        created.metadata_location,
+        "a refused computation commits nothing",
+    )
+    var first = List[RecordBatch]()
+    first.append(write_batch(schema, 0, 40))
+    _ = cat.append("db", "t", first)
+
+    var cols: List[String] = ["id", "region", "ok"]
+    var t = cat.compute_table_stats("db", "t", cols)
+    assert_equal(len(t.metadata.statistics), 1)
+    ref entry = t.metadata.statistics[0]
+    assert_equal(entry.snapshot_id, t.metadata.current_snapshot_id)
+    assert_equal(len(entry.blob_metadata), 3)
+    var back = cat.load_table("db", "t")
+    assert_equal(back.metadata_location, t.metadata_location)
+    assert_equal(len(back.metadata.statistics), 1)
+    assert_equal(
+        back.metadata.statistics[0].statistics_path, entry.statistics_path
+    )
+    assert_equal(
+        back.metadata.statistics[0].file_size_in_bytes,
+        Int64(back.io.length(entry.statistics_path)),
+    )
+    assert_equal(back.column_ndv("id"), 40)
+    assert_equal(back.column_ndv("region"), 5)
+    assert_equal(back.column_ndv("ok"), 2)
+    assert_equal(back.column_ndv("amount"), -1, "not sketched")
+
+    # A second snapshot gets its own file; the first one's entry stays.
+    var second = List[RecordBatch]()
+    second.append(write_batch(schema, 40, 20))
+    _ = cat.append("db", "t", second)
+    var t2 = cat.compute_table_stats("db", "t")
+    assert_equal(len(t2.metadata.statistics), 2)
+    var back2 = cat.load_table("db", "t")
+    assert_equal(len(back2.metadata.statistics), 2)
+    assert_equal(back2.column_ndv("id"), 60)
+    assert_equal(back2.column_ndv("amount"), 45, "every column by default")
+
+    # The same snapshot again: its entry is replaced, not added.
+    var id_only: List[String] = ["id"]
+    var t3 = cat.compute_table_stats("db", "t", id_only)
+    assert_equal(len(t3.metadata.statistics), 2)
+    var back3 = cat.load_table("db", "t")
+    assert_equal(back3.column_ndv("id"), 60)
+    assert_equal(back3.column_ndv("region"), -1, "only id this time")
+
+
+def test_sql_catalog_compute_table_stats() raises:
+    for backend in sql_catalog_backends():
+        _sql_catalog_compute_table_stats_on(backend)
+
+
+def test_glue_compute_table_stats_retries_a_conflict() raises:
+    """Through the Glue mock, on a `conflict_once` table (renamed into place,
+    so the append before it does not use up the rigged conflict): the first
+    `UpdateTable` loses to "another writer", the retry lands, and the
+    refused attempt's statistics file is deleted again."""
+    if getenv("ICEBERG_TEST_GLUE", "") == "":
+        print("  (skipped: no ICEBERG_TEST_GLUE)")
+        return
+    var cat = iso_glue_catalog()
+    var ns = iso_unique("stats_")
+    cat.create_namespace(ns)
+    var schema = Schema.parse(WRITE_SCHEMA)
+    _ = cat.create_table(ns, "t", schema)
+    var b = List[RecordBatch]()
+    b.append(write_batch(schema, 0, 30))
+    _ = cat.append(ns, "t", b)
+    _ = cat.rename_table(ns, "t", ns, "conflict_once_s")
+    var before = cat.get_glue_table(ns, "conflict_once_s")
+
+    var cols: List[String] = ["id", "region"]
+    var t = cat.compute_table_stats(ns, "conflict_once_s", cols)
+    assert_equal(len(t.metadata.statistics), 1)
+    var g = cat.get_glue_table(ns, "conflict_once_s")
+    assert_equal(g.version_id, String(Int(before.version_id) + 2))
+    assert_equal(g.metadata_location(), t.metadata_location)
+    var back = cat.load_table(ns, "conflict_once_s")
+    assert_equal(len(back.metadata.statistics), 1)
+    assert_equal(back.column_ndv("id"), 30)
+    assert_equal(back.column_ndv("region"), 5)
+    var names = back.io.list_names(back.metadata.location + "/metadata")
+    var stats_files = 0
+    for k in range(len(names)):
+        if names[k].endswith(".stats"):
+            stats_files += 1
+    assert_equal(stats_files, 1, "the refused attempt's file is gone")
+
+
+# ── Theta sketches in serial version 4 (#120) ─────────────────────────────
+from iceberg.theta import CompactThetaSketch, ThetaSketch, theta_union
+
+comptime THETA_V4_FIXTURES = FIXTURES + "/theta_v4"
+
+
+def _theta_fixture(name: String) raises -> List[UInt8]:
+    return FileIO.local().read_all(THETA_V4_FIXTURES + "/" + name)
+
+
+def test_theta_v4_decodes_as_datasketches_wrote_it() raises:
+    """Compressed (serial version 4) sketches DataSketches wrote — the C++
+    library, with datasketches-java writing the same bytes (see
+    tools/theta_v4/make_fixtures.py): each decodes to the library's own
+    retained count, theta and estimate, holds exactly the hashes of the
+    version 3 form of the same sketch, and re-serializes to that version 3
+    form byte for byte."""
+    var want = parse_json(read_file(THETA_V4_FIXTURES + "/expected.json"))
+    var cases = want.get(want.root, "sketches")
+    assert_equal(want.size(cases), 5)
+    var saw_estimation = False
+    for k in range(want.size(cases)):
+        var w = want.at(cases, k)
+        var name = want.req_string(w, "name")
+        var v4 = _theta_fixture(name + ".v4.bin")
+        var v3 = _theta_fixture(name + ".v3.bin")
+        assert_equal(Int(v4[1]), 4, name)
+        var c = CompactThetaSketch.deserialize(Span(v4))
+        var plain = CompactThetaSketch.deserialize(Span(v3))
+        assert_false(c.empty, name)
+        assert_equal(c.num_retained(), Int(want.req_int(w, "retained")), name)
+        assert_equal(Int64(c.theta), want.req_int(w, "theta"), name)
+        assert_equal(c.estimate(), Float64(want.req_string(w, "estimate")))
+        assert_equal(c.num_retained(), plain.num_retained(), name)
+        for i in range(c.num_retained()):
+            assert_equal(c.entries[i], plain.entries[i], name)
+        var out = c.serialize()
+        assert_equal(len(out), len(v3), name)
+        for i in range(len(v3)):
+            assert_equal(out[i], v3[i], name)
+        if c.is_estimation_mode():
+            saw_estimation = True
+    assert_true(saw_estimation, "one case keeps theta in its preamble")
+
+
+def test_theta_v4_unions_with_our_sketches() raises:
+    """A decoded version 4 sketch merges like any other: longs 0..99 from
+    DataSketches with longs 50..149 sketched here is exactly 150."""
+    var theirs = CompactThetaSketch.deserialize(
+        Span(_theta_fixture("longs_100.v4.bin"))
+    )
+    var ours = ThetaSketch()
+    for i in range(50, 150):
+        var b = List[UInt8]()
+        for k in range(8):
+            b.append(UInt8((UInt64(i) >> UInt64(8 * k)) & 0xFF))
+        ours.update(Span(b))
+    var u = theta_union(theirs, ours.compact())
+    assert_equal(u.num_retained(), 150)
+    assert_equal(u.estimate(), 150.0)
+
+
+def test_theta_v4_refuses_what_it_cannot_read() raises:
+    var good = _theta_fixture("longs_100.v4.bin")
+    var short = List[UInt8]()
+    for k in range(len(good) - 1):
+        short.append(good[k])
+    with assert_raises(contains="claims"):
+        _ = CompactThetaSketch.deserialize(Span(short))
+    var no_bits = good.copy()
+    no_bits[3] = 0
+    with assert_raises(contains="entries"):
+        _ = CompactThetaSketch.deserialize(Span(no_bits))
+    var count = good.copy()
+    count[4] = 5
+    with assert_raises(contains="entry count"):
+        _ = CompactThetaSketch.deserialize(Span(count))
+    var seeded = good.copy()
+    seeded[6] = 0
+    with assert_raises(contains="seed hash"):
+        _ = CompactThetaSketch.deserialize(Span(seeded))

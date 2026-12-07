@@ -1,0 +1,34 @@
+{
+ "sketches": [
+  {
+   "name": "longs_8",
+   "retained": 8,
+   "theta": 9223372036854775807,
+   "estimate": "8.0"
+  },
+  {
+   "name": "longs_100",
+   "retained": 100,
+   "theta": 9223372036854775807,
+   "estimate": "100.0"
+  },
+  {
+   "name": "longs_300_lgk9",
+   "retained": 300,
+   "theta": 9223372036854775807,
+   "estimate": "300.0"
+  },
+  {
+   "name": "longs_1000_lgk5",
+   "retained": 34,
+   "theta": 372268645616815868,
+   "estimate": "842.3880252753064"
+  },
+  {
+   "name": "strings_abc",
+   "retained": 3,
+   "theta": 9223372036854775807,
+   "estimate": "3.0"
+  }
+ ]
+}
