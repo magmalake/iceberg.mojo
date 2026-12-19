@@ -191,7 +191,7 @@ self-checked — the expected values come from them, never from this code. See
 | **(z)** Metadata tables — `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests`, `files` | PyIceberg `table.inspect` | ✅ **72 / 72** (12 tables × 6), column by column: name, Arrow type, nullability and every cell |
 | **(z′)** Branches and tags **we make and write to** — ref types, snapshots, retention, each ref's rows; and refs **PyIceberg** made, read by us | PyIceberg **and** DuckDB | ✅ **2 / 2 tables** (v2, v3) with 6 refs each after an expiry; 3 PyIceberg refs over the filesystem and 3 over the SQL catalog read back alike |
 | **(x)** `expire_snapshots` | itself, file by file | ✅ a dry run that touches nothing and never names a live file; an expiry that removes exactly what a copy-on-write delete orphaned; `keep_last` and an age cut; a superseded Puffin file removed while the live one stays |
-| Tests | | **248 passing**, 0 skipped, on the pinned Mojo nightly (1.3.0.dev2026120205); the SQL-catalog tests run twice, on sqlite and on PostgreSQL |
+| Tests | | **248 passing**, 0 skipped, on the pinned Mojo release (1.3.0); the SQL-catalog tests run twice, on sqlite and on PostgreSQL |
 | CI | | 3 jobs: tests × {ubuntu, macOS}, each running the REST mock and MinIO, plus a write-interop job running PyIceberg and DuckDB against **36 tables** we wrote and importing a nested scan into pyarrow |
 
 ### The one plan disagreement, and why it is not a bug
@@ -1692,7 +1692,7 @@ Consume it with:
 
 Sibling tins are consumed by **source path**, not as pixi packages:
 pixi-build-mojo emits a precompiled artifact built with the pinned
-`mojo-compiler` (1.3.0.dev2026120205), and any other compiler refuses to load
+`mojo-compiler` (1.3.0), and any other compiler refuses to load
 it. Source paths work with any compiler that can build the sources. The four FFI tins (objectstore, zstd, lz4, brotli) are *also*
 pixi git source dependencies, which is what installs their C shims into the
 environment; a consumer needs the same. sqlite.mojo and postgres.mojo (the SQL

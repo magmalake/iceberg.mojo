@@ -15168,7 +15168,7 @@ def _orph_set_mtime(path: String, ms: Int64):
     var sec = ms // 1000
     var usec = (ms % 1000) * 1000
     var tv: List[Int64] = [sec, usec, sec, usec]
-    _ = external_call["utimes", Int32](c.unsafe_ptr(), tv.unsafe_ptr())
+    _ = external_call["utimes", Int32](c.unsafe_ptr(), Int(tv.unsafe_ptr()))
     _ = c^
     _ = tv^
 
