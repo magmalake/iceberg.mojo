@@ -505,11 +505,13 @@ def decimal_text(unscaled_be: List[UInt8], scale: Int) -> String:
         digits = "0"
     else:
         while not _mag_is_zero(mag):
-            digits = String(_mag_divmod10(mag)) + digits
+            var longer_digits = String(_mag_divmod10(mag)) + digits
+            digits = longer_digits^
     if scale <= 0:
         return ("-" if neg else "") + digits
     while digits.byte_length() <= scale:
-        digits = "0" + digits
+        var longer_digits = "0" + digits
+        digits = longer_digits^
     var cut = digits.byte_length() - scale
     return (
         ("-" if neg else "")
@@ -634,7 +636,8 @@ def _time_text(v: Int64, frac_digits: Int) -> String:
     if frac != 0:
         var fs = String(frac)
         while fs.byte_length() < frac_digits:
-            fs = "0" + fs
+            var longer_fs = "0" + fs
+            fs = longer_fs^
         while fs.byte_length() > 1 and fs.as_bytes()[
             fs.byte_length() - 1
         ] == UInt8(48):
@@ -652,11 +655,13 @@ def _pad4(v: Int64) -> String:
     if v < 0:
         var s = String(-v)
         while s.byte_length() < 4:
-            s = "0" + s
+            var longer_s = "0" + s
+            s = longer_s^
         return "-" + s
     var s = String(v)
     while s.byte_length() < 4:
-        s = "0" + s
+        var longer_s = "0" + s
+        s = longer_s^
     return s^
 
 

@@ -386,8 +386,8 @@ def files_table(m: TableMetadata, io: FileIO) raises -> RecordBatch:
     a file without any, and `key_metadata` and `sort_order_id` are null when
     the manifest leaves them out."""
     var schema = m.schema()
-    var union = _partition_union(m)
-    var ptype = union.partition_type(schema)
+    var all_parts = _partition_union(m)
+    var ptype = all_parts.partition_type(schema)
     ref proot = ptype.store.nodes[ptype.root]
 
     var b = _Builder()
@@ -439,7 +439,7 @@ def files_table(m: TableMetadata, io: FileIO) raises -> RecordBatch:
         # Where each of this spec's fields sits in the union struct.
         var slot = List[Int]()
         for k in range(len(spec.fields)):
-            slot.append(union.field_index(spec.fields[k].field_id))
+            slot.append(all_parts.field_index(spec.fields[k].field_id))
         for e_at in range(len(manifest.entries)):
             ref e = manifest.entries[e_at]
             if not e.is_live():
