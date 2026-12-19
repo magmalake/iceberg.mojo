@@ -1699,9 +1699,16 @@ struct SparseFile(Movable):
         self.size = 0
 
     def __init__(out self, size: Int) raises:
+        # All `Int`, as memory-region declares mmap: one program may link both,
+        # and two `external_call`s of one symbol must agree.
         var addr = Int(
             external_call["mmap", Int](
-                0, size, _PROT_READ_WRITE, _map_anonymous(), Int32(-1), Int64(0)
+                0,
+                size,
+                Int(_PROT_READ_WRITE),
+                Int(_map_anonymous()),
+                -1,
+                Int64(0),
             )
         )
         if addr == -1 or addr == 0:
