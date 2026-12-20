@@ -22,6 +22,13 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
   the two rounds. Rows and their order are unchanged.
 - Depends on evloop-mojo, and on objectstore-mojo with `objectstore.aio`.
 
+## [0.14.2] - 2026-12-20
+
+### Changed
+
+- objectstore-mojo 0.6.2: libcurl connections stay open when their thread exits,
+  and requests use HTTP/1.1 only, so a batch spreads over its connections.
+
 ## [0.14.1] - 2026-12-19
 
 ### Changed
