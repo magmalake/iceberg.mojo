@@ -34,7 +34,7 @@ platforms = ["osx-arm64", "linux-64"]
 # `mojo-compiler` because `fmt` and `format-check` need the `mojo format` that
 # only the bigger package ships.
 mojo = "==1.3.0"
-objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "20e7f57881ea3d399969a9e8044ffe397c3dc5f1" }
+objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "4213c3cb388ce0c1ee03e97759fc7af5bed805e9" }
 zstd-mojo = { git = "https://github.com/magmalake/zstd.mojo", rev = "fc95864a0e5c42ba13f5b45d839953215a734d21" }
 lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "e27df2bab7f71ec32d031dcddfeab588c86662e2" }
 brotli-mojo = { git = "https://github.com/magmalake/brotli.mojo", rev = "d9894579cd773a3e275aa1625826161fae500c5a" }
@@ -195,7 +195,7 @@ deflate-mojo = { git = "https://github.com/magmalake/deflate.mojo", rev = "3a8e0
 avro-mojo = { git = "https://github.com/magmalake/avro.mojo", rev = "dcc171bdb5e9b5b4238563979064e133abf0d12d" }
 hashes-mojo = { git = "https://github.com/magmalake/hashes.mojo", rev = "2dadac1f6c00136e5ef3686b1694f129df8acbe1" }
 lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "e27df2bab7f71ec32d031dcddfeab588c86662e2" }
-objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "20e7f57881ea3d399969a9e8044ffe397c3dc5f1" }
+objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "4213c3cb388ce0c1ee03e97759fc7af5bed805e9" }
 arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "89322366d9a3ff5fb08180dc834a67316e863b6b" }
 # iceberg reads and writes ZSTD, so it wants the full codec set. This is the
 # tin in parquet.mojo's full/ subdirectory; it pulls parquet-mojo with it.
@@ -215,7 +215,7 @@ deflate-mojo = { git = "https://github.com/magmalake/deflate.mojo", rev = "3a8e0
 avro-mojo = { git = "https://github.com/magmalake/avro.mojo", rev = "dcc171bdb5e9b5b4238563979064e133abf0d12d" }
 hashes-mojo = { git = "https://github.com/magmalake/hashes.mojo", rev = "2dadac1f6c00136e5ef3686b1694f129df8acbe1" }
 lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "e27df2bab7f71ec32d031dcddfeab588c86662e2" }
-objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "20e7f57881ea3d399969a9e8044ffe397c3dc5f1" }
+objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "4213c3cb388ce0c1ee03e97759fc7af5bed805e9" }
 arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "89322366d9a3ff5fb08180dc834a67316e863b6b" }
 # iceberg reads and writes ZSTD, so it wants the full codec set. This is the
 # tin in parquet.mojo's full/ subdirectory; it pulls parquet-mojo with it.
