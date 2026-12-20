@@ -10,6 +10,18 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+### Changed
+
+- A scan opens each group of `files_at_once` data files as a pipeline per
+  file, on [evloop](https://github.com/magmalake/evloop.mojo) futures
+  ([flare](https://github.com/ehsanmok/flare)'s reactor, by Ehsan M.
+  Kermani) through objectstore's new `objectstore.aio`: each file asks for its
+  column chunks as soon as its own footer is in, instead of every file waiting
+  for the slowest footer of the group. All of a group's reads are in flight
+  together on the fetching thread. `ScanOptions.pipelined_open = False` keeps
+  the two rounds. Rows and their order are unchanged.
+- Depends on evloop-mojo, and on objectstore-mojo with `objectstore.aio`.
+
 ## [0.14.1] - 2026-12-19
 
 ### Changed

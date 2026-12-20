@@ -1305,8 +1305,17 @@ struct ScanOptions(Copyable, Defaultable, Movable):
     for object storage then overlap the decoding instead of adding to it, as
     pyarrow's I/O pool does beside its CPU thread."""
 
+    var pipelined_open: Bool
+    """Open each of the `files_at_once` files as its own pipeline, footer
+    then chunks, on objectstore's evloop futures (`objectstore.aio`), instead
+    of in two rounds (every footer, then every file's chunks). A file then
+    asks for its chunks as soon as its own footer is in, and a slow footer
+    holds up only its own file. On by default; the rows and their order do
+    not change either way."""
+
     def __init__(out self):
         self.overlap_io = True
+        self.pipelined_open = True
         self.batch_size = 1 << 20
         self.limit = -1
         self.verify_crc = False
