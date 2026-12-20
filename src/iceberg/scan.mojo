@@ -26,6 +26,10 @@ returns, so the two can be diffed directly.
 
 from threads import OpaquePtr, num_cpus, opaque_ptr, parallel_for
 
+from evloop import JoinAll, block_on
+from evloop.future import Context, Future, Poll
+from objectstore.aio import ReadRangesMany
+
 from .expressions import (
     Expr,
     InclusiveMetricsEvaluator,
@@ -1254,6 +1258,153 @@ struct TableScan(Copyable, Movable):
         return out^
 
 
+comptime _OF_FOOTER = 0
+comptime _OF_CHUNKS = 1
+comptime _OF_DONE = 2
+
+
+struct _OpenFile(Future):
+    """One data file opened as a pipeline: its footer, then (parsed) its
+    column chunks, each as soon as the step before is in. Output: the
+    `OpenDataFile`, filled and ready to decode.
+
+    The reads are `objectstore.aio.ReadRangesMany` futures, so a group's
+    files all wait on the network at once on one thread, each at its own
+    pace. Parsing the footer and reading any delete files happen inside
+    `poll`, synchronously, as `_open_group` always did them.
+    """
+
+    comptime Output = OpenDataFile
+
+    var _io: FileIO
+    var _task: FileScanTask
+    var _spec: PartitionSpec
+    var _schema: Schema
+    var _projected: List[Int]
+    var _meta_columns: List[String]
+    var _mapping: NameMapping
+    var _case_sensitive: Bool
+    var _options: ScanOptions
+    var _state: Int
+    var _fetch: Optional[ReadRangesMany]
+    var _opened: Optional[OpenDataFile]
+    var _needs: List[ByteRange]
+
+    def __init__(
+        out self,
+        io: FileIO,
+        task: FileScanTask,
+        spec: PartitionSpec,
+        schema: Schema,
+        projected: List[Int],
+        meta_columns: List[String],
+        mapping: NameMapping,
+        case_sensitive: Bool,
+        options: ScanOptions,
+    ) raises:
+        self._io = io.copy()
+        self._task = task.copy()
+        self._spec = spec.copy()
+        self._schema = schema.copy()
+        self._projected = projected.copy()
+        self._meta_columns = meta_columns.copy()
+        self._mapping = mapping.copy()
+        self._case_sensitive = case_sensitive
+        self._options = options.copy()
+        self._state = _OF_FOOTER
+        self._opened = None
+        self._needs = List[ByteRange]()
+        var size = Int(self._task.data_file.file_size_in_bytes)
+        var want = List[ByteRange]()
+        if size >= 12:
+            var n = min(size, FOOTER_PREFETCH)
+            want.append(ByteRange(size - n, n))
+        self._fetch = self._io.read_ranges_many_async(
+            [self._task.data_file.file_path], [want^]
+        )
+
+    def poll(mut self, mut cx: Context) raises -> Poll:
+        if self._state == _OF_FOOTER:
+            var p = self._fetch.value().poll(cx)
+            if not p.is_ready():
+                return p
+            var got = self._fetch.value().take()
+            self._fetch = None
+            var tail = List[UInt8]()
+            if len(got[0]) > 0:
+                swap(tail, got[0][0])
+            self._opened = open_data_file(
+                self._io,
+                self._task.data_file,
+                self._task.delete_files,
+                self._task.data_sequence_number,
+                self._spec,
+                self._schema,
+                self._projected,
+                self._meta_columns,
+                self._mapping,
+                self._task.residual,
+                self._case_sensitive,
+                self._options,
+                self._task.start,
+                self._task.length,
+                tail^,
+            )
+            self._needs = self._opened.value().needed()
+            if len(self._needs) == 0:
+                self._state = _OF_DONE
+                return Poll.ready()
+            self._fetch = self._io.read_ranges_many_async(
+                [self._task.data_file.file_path], [self._needs.copy()]
+            )
+            self._state = _OF_CHUNKS
+        if self._state == _OF_CHUNKS:
+            var p = self._fetch.value().poll(cx)
+            if not p.is_ready():
+                return p
+            var chunks = self._fetch.value().take()
+            self._fetch = None
+            self._opened.value().fill(self._needs, chunks[0])
+            self._state = _OF_DONE
+        return Poll.ready()
+
+    def take(mut self) raises -> OpenDataFile:
+        return self._opened.take()
+
+
+def _open_group_pipelined(
+    io: FileIO,
+    tasks: List[FileScanTask],
+    specs: List[PartitionSpec],
+    schema: Schema,
+    projected: List[Int],
+    meta_columns: List[String],
+    mapping: NameMapping,
+    case_sensitive: Bool,
+    options: ScanOptions,
+    lo: Int,
+    hi: Int,
+) raises -> List[OpenDataFile]:
+    """`_open_group` with each file its own `_OpenFile` pipeline, all of
+    them in flight together on this thread."""
+    var files = List[_OpenFile](capacity=hi - lo)
+    for k in range(lo, hi):
+        files.append(
+            _OpenFile(
+                io,
+                tasks[k],
+                specs[k],
+                schema,
+                projected,
+                meta_columns,
+                mapping,
+                case_sensitive,
+                options,
+            )
+        )
+    return block_on(JoinAll[_OpenFile](files^))
+
+
 def _open_group(
     io: FileIO,
     tasks: List[FileScanTask],
@@ -1269,6 +1420,20 @@ def _open_group(
 ) raises -> List[OpenDataFile]:
     """Tasks `lo` to `hi` opened and filled, ready to decode: their footers
     in one round of requests, then all their chunks in the next."""
+    if options.pipelined_open:
+        return _open_group_pipelined(
+            io,
+            tasks,
+            specs,
+            schema,
+            projected,
+            meta_columns,
+            mapping,
+            case_sensitive,
+            options,
+            lo,
+            hi,
+        )
     var locations = List[String]()
     var tails = List[List[ByteRange]]()
     for k in range(lo, hi):

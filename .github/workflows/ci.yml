@@ -115,6 +115,13 @@ jobs:
           repository: magmalake/objectstore.mojo
           path: objectstore.mojo
 
+      # objectstore.aio and the scan's pipelined open import evloop
+      # (`-I ../evloop.mojo/src`).
+      - uses: actions/checkout@v4
+        with:
+          repository: magmalake/evloop.mojo
+          path: evloop.mojo
+
       - uses: actions/checkout@v4
         with:
           repository: magmalake/zstd.mojo
@@ -267,6 +274,13 @@ jobs:
         with:
           repository: magmalake/objectstore.mojo
           path: objectstore.mojo
+
+      # objectstore.aio and the scan's pipelined open import evloop
+      # (`-I ../evloop.mojo/src`).
+      - uses: actions/checkout@v4
+        with:
+          repository: magmalake/evloop.mojo
+          path: evloop.mojo
 
       - uses: actions/checkout@v4
         with:

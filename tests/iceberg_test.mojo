@@ -2994,6 +2994,58 @@ def test_overlapped_reads_return_the_same_rows() raises:
     print("    overlapped reads:", checked, "comparisons")
 
 
+def _open_options(group: Int, overlap: Bool, pipelined: Bool) -> ScanOptions:
+    var o = _overlap_options(group, overlap)
+    o.pipelined_open = pipelined
+    return o^
+
+
+def test_pipelined_open_returns_the_same_rows() raises:
+    """Opening each file as its own footer-then-chunks pipeline (evloop
+    futures) gives the rows the two-round open gives, in the same order:
+    every fixture table, groups of 1 and 8, with and without the overlap."""
+    var tables = fixture_table_names()
+    var checked = 0
+    for k in range(len(tables)):
+        var want = encoded_rows(
+            fixture_scan(tables[k]).to_table(_open_options(1, False, False))
+        )
+        for group in [1, 8]:
+            for overlap in [False, True]:
+                var got = encoded_rows(
+                    fixture_scan(tables[k]).to_table(
+                        _open_options(group, overlap, True)
+                    )
+                )
+                assert_equal(_diff(got, want), "", tables[k])
+                assert_equal(len(got), len(want), tables[k])
+                checked += 1
+    print("    pipelined opens:", checked, "comparisons")
+
+
+def test_s3_pipelined_open() raises:
+    """The same over S3, where the pipelines' requests are in flight
+    together on the fetching thread."""
+    if _s3_warehouse() == "":
+        print("SKIP test_s3_pipelined_open: no ICEBERG_TEST_S3")
+        return
+    for name in [
+        String("unpartitioned"),
+        String("ident_part"),
+        String("deletes_v2"),
+        String("evolved"),
+    ]:
+        var t = Table.load(_s3_warehouse() + "/" + name, s3_io())
+        var want = encoded_rows(t.scan().to_table(_open_options(8, True, False)))
+        for group in [1, 8]:
+            for overlap in [False, True]:
+                var got = encoded_rows(
+                    t.scan().to_table(_open_options(group, overlap, True))
+                )
+                assert_equal(_diff(got, want), "", name)
+                assert_equal(len(got), len(want), name)
+
+
 def test_s3_overlapped_reads() raises:
     """The same over S3, where the fetching thread makes the requests."""
     if _s3_warehouse() == "":

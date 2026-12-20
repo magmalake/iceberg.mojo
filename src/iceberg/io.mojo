@@ -32,6 +32,7 @@ from objectstore.fileio import (
     FileIOResolver,
 )
 from objectstore.fileio import AnyOutputFile
+from objectstore.aio import ReadRangesMany
 from objectstore.ranges import ByteRange
 
 from .json import substr
@@ -266,6 +267,19 @@ struct FileIO(Copyable, Movable):
         for ref r in ranges:
             self._counts[].ranged_reads += len(r)
         return self.resolver.read_ranges_many(abs, ranges)
+
+    def read_ranges_many_async(
+        self, locations: List[String], ranges: List[List[ByteRange]]
+    ) raises -> ReadRangesMany:
+        """`read_ranges_many` as an evloop future (`objectstore.aio`), for a
+        caller inside an evloop task; `evloop.block_on` runs it from plain
+        code."""
+        var abs = List[String](capacity=len(locations))
+        for ref loc in locations:
+            abs.append(self.absolute(loc))
+        for ref r in ranges:
+            self._counts[].ranged_reads += len(r)
+        return ReadRangesMany(self.resolver, abs^, ranges.copy())
 
     def read_all_many(
         self, locations: List[String]
