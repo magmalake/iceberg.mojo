@@ -10,6 +10,8 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-20
+
 ## [0.14.1] - 2026-12-19
 
 ### Changed
