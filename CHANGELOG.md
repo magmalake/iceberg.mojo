@@ -10,6 +10,8 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-21
+
 ### Changed
 
 - A scan opens each group of `files_at_once` data files as a pipeline per
