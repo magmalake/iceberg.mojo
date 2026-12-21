@@ -1,6 +1,6 @@
 [workspace]
 name = "iceberg-mojo"
-version = "0.14.2"
+version = "0.15.0"
 authors = ["Marius S <39998+winding-lines@users.noreply.github.com>"]
 description = "Native pure-Mojo Apache Iceberg — table metadata, snapshots, partition transforms, expressions, manifests, scan planning, multi-core data reads including nested columns, and writes: append, delete, overwrite and deletion vectors."
 preview = ["pixi-build"]
@@ -34,10 +34,10 @@ platforms = ["osx-arm64", "linux-64"]
 # `mojo-compiler` because `fmt` and `format-check` need the `mojo format` that
 # only the bigger package ships.
 mojo = "==1.3.0"
-objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "acae5fd205bb5f9988bcc589cebe01d6c45cf52e" }
+objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "17ca6209f49b0e68cc958fc9fdc3b13ddda28300" }
 # The scan's pipelined open (objectstore.aio futures): magmalake/evloop.mojo,
 # flare's reactor and futures (Ehsan M. Kermani) outside its HTTP server.
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "e47a1bcb9321a8086ac05dde4ba934cffafcb3a0" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "be24f3f4e8d3d86a3b1c7651b83029cf995eef30" }
 zstd-mojo = { git = "https://github.com/magmalake/zstd.mojo", rev = "fc95864a0e5c42ba13f5b45d839953215a734d21" }
 lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "e27df2bab7f71ec32d031dcddfeab588c86662e2" }
 brotli-mojo = { git = "https://github.com/magmalake/brotli.mojo", rev = "d9894579cd773a3e275aa1625826161fae500c5a" }
@@ -176,7 +176,7 @@ SHLIB_EXT = ".so"
 # Conda package name is iceberg-mojo; the Mojo import stays `from iceberg import …`.
 [package]
 name = "iceberg-mojo"
-version = "0.14.2"
+version = "0.15.0"
 
 [package.build]
 backend = { name = "pixi-build-mojo", version = "0.*" }
@@ -198,10 +198,10 @@ deflate-mojo = { git = "https://github.com/magmalake/deflate.mojo", rev = "3a8e0
 avro-mojo = { git = "https://github.com/magmalake/avro.mojo", rev = "dcc171bdb5e9b5b4238563979064e133abf0d12d" }
 hashes-mojo = { git = "https://github.com/magmalake/hashes.mojo", rev = "2dadac1f6c00136e5ef3686b1694f129df8acbe1" }
 lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "e27df2bab7f71ec32d031dcddfeab588c86662e2" }
-objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "acae5fd205bb5f9988bcc589cebe01d6c45cf52e" }
+objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "17ca6209f49b0e68cc958fc9fdc3b13ddda28300" }
 # The scan's pipelined open (objectstore.aio futures): magmalake/evloop.mojo,
 # flare's reactor and futures (Ehsan M. Kermani) outside its HTTP server.
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "e47a1bcb9321a8086ac05dde4ba934cffafcb3a0" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "be24f3f4e8d3d86a3b1c7651b83029cf995eef30" }
 arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "89322366d9a3ff5fb08180dc834a67316e863b6b" }
 # iceberg reads and writes ZSTD, so it wants the full codec set. This is the
 # tin in parquet.mojo's full/ subdirectory; it pulls parquet-mojo with it.
@@ -221,10 +221,10 @@ deflate-mojo = { git = "https://github.com/magmalake/deflate.mojo", rev = "3a8e0
 avro-mojo = { git = "https://github.com/magmalake/avro.mojo", rev = "dcc171bdb5e9b5b4238563979064e133abf0d12d" }
 hashes-mojo = { git = "https://github.com/magmalake/hashes.mojo", rev = "2dadac1f6c00136e5ef3686b1694f129df8acbe1" }
 lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "e27df2bab7f71ec32d031dcddfeab588c86662e2" }
-objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "acae5fd205bb5f9988bcc589cebe01d6c45cf52e" }
+objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "17ca6209f49b0e68cc958fc9fdc3b13ddda28300" }
 # The scan's pipelined open (objectstore.aio futures): magmalake/evloop.mojo,
 # flare's reactor and futures (Ehsan M. Kermani) outside its HTTP server.
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "e47a1bcb9321a8086ac05dde4ba934cffafcb3a0" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "be24f3f4e8d3d86a3b1c7651b83029cf995eef30" }
 arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "89322366d9a3ff5fb08180dc834a67316e863b6b" }
 # iceberg reads and writes ZSTD, so it wants the full codec set. This is the
 # tin in parquet.mojo's full/ subdirectory; it pulls parquet-mojo with it.
