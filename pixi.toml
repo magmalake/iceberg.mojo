@@ -34,13 +34,13 @@ platforms = ["osx-arm64", "linux-64"]
 # `mojo-compiler` because `fmt` and `format-check` need the `mojo format` that
 # only the bigger package ships.
 mojo = "==1.3.0"
-objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "17ca6209f49b0e68cc958fc9fdc3b13ddda28300" }
+objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "3681091c5905aa9a901569b155d3ecd32aed2520" }
 # The scan's pipelined open (objectstore.aio futures): magmalake/evloop.mojo,
 # flare's reactor and futures (Ehsan M. Kermani) outside its HTTP server.
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "be24f3f4e8d3d86a3b1c7651b83029cf995eef30" }
-zstd-mojo = { git = "https://github.com/magmalake/zstd.mojo", rev = "fc95864a0e5c42ba13f5b45d839953215a734d21" }
-lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "e27df2bab7f71ec32d031dcddfeab588c86662e2" }
-brotli-mojo = { git = "https://github.com/magmalake/brotli.mojo", rev = "d9894579cd773a3e275aa1625826161fae500c5a" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "4ce280622f7f930ac6f034ce6c9864d6ec964277" }
+zstd-mojo = { git = "https://github.com/magmalake/zstd.mojo", rev = "704a0f866e2adba20c981bfd419b4fbf9d1b4c68" }
+lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "4941b29ef43a54e0fb71556761a815a83e1248eb" }
+brotli-mojo = { git = "https://github.com/magmalake/brotli.mojo", rev = "92c35906846b3a6be2efb9aef64f3c56c025f8bf" }
 libcurl = ">=8,<9"
 # sqlite.mojo (the SQL catalog's backing store) the same way: a git dependency
 # purely so pixi installs its transitive C lib, while ICEBERG_INCLUDES below
@@ -49,13 +49,13 @@ libcurl = ">=8,<9"
 # the row count the catalog's guarded UPDATE reads. The rev matters here and
 # not only in the source checkout because `sqlite` can resolve to this
 # package's installed .mojopkg rather than to the `-I ../sqlite.mojo` checkout.
-sqlite-mojo = { git = "https://github.com/magmalake/sqlite.mojo", rev = "4c4fbafea95a57e26a2f999b49b0082bee7a544f" }
+sqlite-mojo = { git = "https://github.com/magmalake/sqlite.mojo", rev = "d213c0539e565f5bb94c75f4a53f3afddbb3be5a" }
 libsqlite = ">=3.45,<4"
 sqlite = ">=3.45,<4"
 # postgres.mojo, the SQL catalog's other backend, on the same terms: the git
 # dependency is what installs libpq's dependency closure, while
 # ICEBERG_INCLUDES points the compiler at ../postgres.mojo/src.
-postgres-mojo = { git = "https://github.com/magmalake/postgres.mojo", rev = "6a59f691ff12af3008b84588cf3ef3be671922de" }
+postgres-mojo = { git = "https://github.com/magmalake/postgres.mojo", rev = "70666fa28c7c7dfdb403a7a2559b90a6d4ee11f6" }
 libpq = ">=16,<19"
 # The full server (initdb, pg_ctl, pg_isready, createdb) is only used by the
 # tests and the Postgres parity gate: scripts/pg-server.sh starts a throwaway
@@ -179,11 +179,14 @@ name = "iceberg-mojo"
 version = "0.15.0"
 
 [package.build]
-backend = { name = "pixi-build-mojo", version = "0.*" }
+backend = { name = "pixi-build-mojo", version = "0.3.*" }
 
 [package.build.config.pkg]
 path = "src/iceberg"
 name = "iceberg"
+# pixi-build-mojo 0.3 ships a library as source by default; keep the
+# precompiled package (.mojoc) that consumers have always installed.
+format = "precompiled"
 # Sibling tins arrive as .mojopkg in the host prefix; pixi-build-mojo does not
 # add them to the import path on its own.
 extra-args = ["-I", "$PREFIX/lib/mojo"]
@@ -194,43 +197,43 @@ extra-args = ["-I", "$PREFIX/lib/mojo"]
 # ever resolve in this checkout.
 [package.host-dependencies]
 mojo-compiler = "==1.3.0"
-deflate-mojo = { git = "https://github.com/magmalake/deflate.mojo", rev = "3a8e01afee5de41d999a378842df229b574200dc" }
-avro-mojo = { git = "https://github.com/magmalake/avro.mojo", rev = "dcc171bdb5e9b5b4238563979064e133abf0d12d" }
-hashes-mojo = { git = "https://github.com/magmalake/hashes.mojo", rev = "2dadac1f6c00136e5ef3686b1694f129df8acbe1" }
-lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "e27df2bab7f71ec32d031dcddfeab588c86662e2" }
-objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "17ca6209f49b0e68cc958fc9fdc3b13ddda28300" }
+deflate-mojo = { git = "https://github.com/magmalake/deflate.mojo", rev = "74aeba718417fcb75e621cdc3b9108a3c626d077" }
+avro-mojo = { git = "https://github.com/magmalake/avro.mojo", rev = "afa329968758d5810c241ea07251e03928edba02" }
+hashes-mojo = { git = "https://github.com/magmalake/hashes.mojo", rev = "979edcd0dcd487eaf0a768b36bc4b65fb18b67c1" }
+lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "4941b29ef43a54e0fb71556761a815a83e1248eb" }
+objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "3681091c5905aa9a901569b155d3ecd32aed2520" }
 # The scan's pipelined open (objectstore.aio futures): magmalake/evloop.mojo,
 # flare's reactor and futures (Ehsan M. Kermani) outside its HTTP server.
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "be24f3f4e8d3d86a3b1c7651b83029cf995eef30" }
-arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "89322366d9a3ff5fb08180dc834a67316e863b6b" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "4ce280622f7f930ac6f034ce6c9864d6ec964277" }
+arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "d94b80c80f5ea8ab682dcb7d98c20f52e6b2e0fe" }
 # iceberg reads and writes ZSTD, so it wants the full codec set. This is the
 # tin in parquet.mojo's full/ subdirectory; it pulls parquet-mojo with it.
-parquet-full-mojo = { git = "https://github.com/magmalake/parquet.mojo", rev = "c7edf6181e81a8edb9afa17a0d65fa19de7eac9a", subdirectory = "full" }
-postgres-mojo = { git = "https://github.com/magmalake/postgres.mojo", rev = "6a59f691ff12af3008b84588cf3ef3be671922de" }
-roaring-mojo = { git = "https://github.com/magmalake/roaring.mojo", rev = "d92942f84c5d20ac599e78720400ae7b3b52e195" }
-threads-mojo = { git = "https://github.com/magmalake/threads.mojo", rev = "2a243ca26617f414be86ce725c24f1f5d316ffe9" }
-thrift-mojo = { git = "https://github.com/magmalake/thrift.mojo", rev = "345a53de0c12080b974674622d42651a24dde217" }
-sqlite-mojo = { git = "https://github.com/magmalake/sqlite.mojo", rev = "4c4fbafea95a57e26a2f999b49b0082bee7a544f" }
+parquet-full-mojo = { git = "https://github.com/magmalake/parquet.mojo", rev = "b639e85878ce9b5d748b53fe0c2010d2e4d83421", subdirectory = "full" }
+postgres-mojo = { git = "https://github.com/magmalake/postgres.mojo", rev = "70666fa28c7c7dfdb403a7a2559b90a6d4ee11f6" }
+roaring-mojo = { git = "https://github.com/magmalake/roaring.mojo", rev = "f12b8a370a769d0698240e8d88809d92c14e06f4" }
+threads-mojo = { git = "https://github.com/magmalake/threads.mojo", rev = "38cbba69da4b22de0996c0bb8acd527a1d74d361" }
+thrift-mojo = { git = "https://github.com/magmalake/thrift.mojo", rev = "17d54dd01546e0cfd0f2e60ee163decfdaa3b5a4" }
+sqlite-mojo = { git = "https://github.com/magmalake/sqlite.mojo", rev = "d213c0539e565f5bb94c75f4a53f3afddbb3be5a" }
 
 [package.build-dependencies]
 mojo-compiler = "==1.3.0"
 
 [package.run-dependencies]
 mojo-compiler = "==1.3.0"
-deflate-mojo = { git = "https://github.com/magmalake/deflate.mojo", rev = "3a8e01afee5de41d999a378842df229b574200dc" }
-avro-mojo = { git = "https://github.com/magmalake/avro.mojo", rev = "dcc171bdb5e9b5b4238563979064e133abf0d12d" }
-hashes-mojo = { git = "https://github.com/magmalake/hashes.mojo", rev = "2dadac1f6c00136e5ef3686b1694f129df8acbe1" }
-lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "e27df2bab7f71ec32d031dcddfeab588c86662e2" }
-objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "17ca6209f49b0e68cc958fc9fdc3b13ddda28300" }
+deflate-mojo = { git = "https://github.com/magmalake/deflate.mojo", rev = "74aeba718417fcb75e621cdc3b9108a3c626d077" }
+avro-mojo = { git = "https://github.com/magmalake/avro.mojo", rev = "afa329968758d5810c241ea07251e03928edba02" }
+hashes-mojo = { git = "https://github.com/magmalake/hashes.mojo", rev = "979edcd0dcd487eaf0a768b36bc4b65fb18b67c1" }
+lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "4941b29ef43a54e0fb71556761a815a83e1248eb" }
+objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "3681091c5905aa9a901569b155d3ecd32aed2520" }
 # The scan's pipelined open (objectstore.aio futures): magmalake/evloop.mojo,
 # flare's reactor and futures (Ehsan M. Kermani) outside its HTTP server.
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "be24f3f4e8d3d86a3b1c7651b83029cf995eef30" }
-arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "89322366d9a3ff5fb08180dc834a67316e863b6b" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "4ce280622f7f930ac6f034ce6c9864d6ec964277" }
+arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "d94b80c80f5ea8ab682dcb7d98c20f52e6b2e0fe" }
 # iceberg reads and writes ZSTD, so it wants the full codec set. This is the
 # tin in parquet.mojo's full/ subdirectory; it pulls parquet-mojo with it.
-parquet-full-mojo = { git = "https://github.com/magmalake/parquet.mojo", rev = "c7edf6181e81a8edb9afa17a0d65fa19de7eac9a", subdirectory = "full" }
-postgres-mojo = { git = "https://github.com/magmalake/postgres.mojo", rev = "6a59f691ff12af3008b84588cf3ef3be671922de" }
-roaring-mojo = { git = "https://github.com/magmalake/roaring.mojo", rev = "d92942f84c5d20ac599e78720400ae7b3b52e195" }
-threads-mojo = { git = "https://github.com/magmalake/threads.mojo", rev = "2a243ca26617f414be86ce725c24f1f5d316ffe9" }
-thrift-mojo = { git = "https://github.com/magmalake/thrift.mojo", rev = "345a53de0c12080b974674622d42651a24dde217" }
-sqlite-mojo = { git = "https://github.com/magmalake/sqlite.mojo", rev = "4c4fbafea95a57e26a2f999b49b0082bee7a544f" }
+parquet-full-mojo = { git = "https://github.com/magmalake/parquet.mojo", rev = "b639e85878ce9b5d748b53fe0c2010d2e4d83421", subdirectory = "full" }
+postgres-mojo = { git = "https://github.com/magmalake/postgres.mojo", rev = "70666fa28c7c7dfdb403a7a2559b90a6d4ee11f6" }
+roaring-mojo = { git = "https://github.com/magmalake/roaring.mojo", rev = "f12b8a370a769d0698240e8d88809d92c14e06f4" }
+threads-mojo = { git = "https://github.com/magmalake/threads.mojo", rev = "38cbba69da4b22de0996c0bb8acd527a1d74d361" }
+thrift-mojo = { git = "https://github.com/magmalake/thrift.mojo", rev = "17d54dd01546e0cfd0f2e60ee163decfdaa3b5a4" }
+sqlite-mojo = { git = "https://github.com/magmalake/sqlite.mojo", rev = "d213c0539e565f5bb94c75f4a53f3afddbb3be5a" }
