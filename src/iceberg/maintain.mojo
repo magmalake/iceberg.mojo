@@ -84,7 +84,7 @@ comptime MAX_REF_AGE_MS = String("history.expire.max-ref-age-ms")
 comptime DEFAULT_MAX_SNAPSHOT_AGE_MS: Int64 = 432000000
 """Five days, Java's default."""
 comptime DEFAULT_MIN_SNAPSHOTS_TO_KEEP = 1
-comptime NO_AGE_LIMIT: Int64 = Int64.MAX
+comptime NO_AGE_LIMIT: Int64 = Int64.max
 comptime _BATCH = 64
 """Files fetched per `read_all_many`: enough to keep S3 busy, little memory."""
 

@@ -347,7 +347,7 @@ struct _ConcatCtx(Movable):
 
 
 def _concat_one_column(c: Int, ctx: OpaquePtr) -> None:
-    var x = Pointer[_ConcatCtx, MutUntrackedOrigin](
+    var x = Pointer[_ConcatCtx, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(ctx)
     )
     try:
@@ -423,7 +423,7 @@ def _scan_one_file(i: Int, ctx: OpaquePtr) -> None:
     after the join, in task order, so the message a scan fails with does not
     depend on which worker lost.
     """
-    var c = Pointer[_FileScanCtx, MutUntrackedOrigin](
+    var c = Pointer[_FileScanCtx, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(ctx)
     )
     try:

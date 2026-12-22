@@ -775,7 +775,7 @@ def _step(d: Datum, by: Int64) raises -> Datum:
     """
     if by == 0 or not is_integer_like(d.kind):
         return d.copy()
-    if (by > 0 and d.i == Int64.MAX) or (by < 0 and d.i == Int64.MIN):
+    if (by > 0 and d.i == Int64.max) or (by < 0 and d.i == Int64.min):
         return d.copy()
     return Datum.integral(d.kind, d.i + by)
 

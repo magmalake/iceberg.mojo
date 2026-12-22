@@ -39,8 +39,8 @@ def _os_random() -> Tuple[UInt64, UInt64]:
     var got = len(buf)
     if got < 16:
         var pid = Int(external_call["getpid", Int32]())
-        seed(Int(now_ms()) ^ (pid << 40) ^ Int(random_ui64(0, UInt64.MAX)))
-        return (random_ui64(0, UInt64.MAX), random_ui64(0, UInt64.MAX))
+        seed(Int(now_ms()) ^ (pid << 40) ^ Int(random_ui64(0, UInt64.max)))
+        return (random_ui64(0, UInt64.max), random_ui64(0, UInt64.max))
     var hi = UInt64(0)
     var lo = UInt64(0)
     for k in range(8):
