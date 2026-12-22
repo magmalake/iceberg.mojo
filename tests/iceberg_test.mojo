@@ -10905,7 +10905,7 @@ def scan_memory_check(warehouse: String) raises:
         ref col = batch.column(0)
         var p = col.values.unsafe_ptr().unsafe_bitcast[Int64]()
         for k in range(batch.num_rows):
-            ids += p[k]
+            ids += p[unsafe_offset=k]
         rows += batch.num_rows
     var grew = _peak_rss_bytes() - before
     print(
@@ -12049,8 +12049,8 @@ def _wire_partition() raises -> List[Datum]:
     var out = List[Datum]()
     out.append(Datum.bool_(True))
     out.append(Datum.int_(Int64(-2147483648)))
-    out.append(Datum.long_(Int64.MIN))
-    out.append(Datum.long_(Int64.MAX))
+    out.append(Datum.long_(Int64.min))
+    out.append(Datum.long_(Int64.max))
     out.append(Datum.integral(P_DATE, 19723))
     out.append(Datum.integral(P_TIMESTAMPTZ, -1))
     out.append(Datum.float_(Float64(0.1)))
@@ -12247,7 +12247,7 @@ def test_data_file_wire_form_refuses_bad_bytes() raises:
         _ = DataFile.from_bytes(Span(later))
     # A list count no buffer this size could hold.
     var huge = List[UInt8]()
-    var n = Int64.MAX
+    var n = Int64.max
     for k in range(8):
         huge.append(UInt8((UInt64(n) >> UInt64(8 * k)) & 0xFF))
     var pos = 0

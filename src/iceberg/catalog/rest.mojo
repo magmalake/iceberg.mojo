@@ -414,7 +414,7 @@ struct RestCatalog(Copyable, Movable):
         var resp = self.client.get(
             url,
             self.config.request_headers(
-                "GET", url, Span[UInt8, ImmUntrackedOrigin]()
+                "GET", url, Span[UInt8, ImmUnsafeUntrackedOrigin]()
             ),
         )
         if not resp.ok():
@@ -465,7 +465,7 @@ struct RestCatalog(Copyable, Movable):
         var resp = self.client.head(
             url,
             self.config.request_headers(
-                "HEAD", url, Span[UInt8, ImmUntrackedOrigin]()
+                "HEAD", url, Span[UInt8, ImmUnsafeUntrackedOrigin]()
             ),
         )
         if resp.status == 404:

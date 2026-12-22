@@ -1731,7 +1731,7 @@ struct SparseFile(Movable):
         self.addr = move.addr
         self.size = move.size
 
-    def __del__(deinit self):
+    def __deinit__(deinit self):
         if self.size > 0:
             _ = external_call["munmap", Int32](self.addr, self.size)
 
