@@ -39,7 +39,6 @@ from iceberg.io import FileIO, join_path
 from iceberg.prune import GroupProbes, Probe, plan_probes, stored_forms, without
 from iceberg.read import (
     META_POS,
-    NameMapping,
     ScanOptions,
     open_data_file,
 )
@@ -47,20 +46,12 @@ from iceberg.scan import TableScan
 from iceberg.schema import Schema
 from iceberg.transforms import PartitionSpec
 from iceberg.types import (
-    P_BINARY,
     P_DATE,
-    P_DECIMAL,
-    P_DOUBLE,
-    P_FIXED,
     P_FLOAT,
-    P_INT,
-    P_LONG,
-    P_STRING,
     P_TIME,
     P_TIMESTAMP,
     P_TIMESTAMPTZ,
     P_TIMESTAMP_NS,
-    P_UUID,
 )
 from iceberg.update_schema import UpdateSchema
 from iceberg.util import now_ms
