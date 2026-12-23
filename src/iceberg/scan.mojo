@@ -1259,13 +1259,15 @@ struct TableScan(Copyable, Movable):
 
 
 comptime _OF_FOOTER = 0
-comptime _OF_CHUNKS = 1
-comptime _OF_DONE = 2
+comptime _OF_PROBES = 1
+comptime _OF_CHUNKS = 2
+comptime _OF_DONE = 3
 
 
 struct _OpenFile(Future):
-    """One data file opened as a pipeline: its footer, then (parsed) its
-    column chunks, each as soon as the step before is in. Output: the
+    """One data file opened as a pipeline: its footer, then (parsed) the bloom
+    filters and dictionaries worth probing, if any, then its column chunks,
+    each as soon as the step before is in. Output: the
     `OpenDataFile`, filled and ready to decode.
 
     The reads are `objectstore.aio.ReadRangesMany` futures, so a group's
@@ -1350,14 +1352,20 @@ struct _OpenFile(Future):
                 self._task.length,
                 tail^,
             )
-            self._needs = self._opened.value().needed()
-            if len(self._needs) == 0:
-                self._state = _OF_DONE
+            self._needs = self._opened.value().probe_ranges()
+            if len(self._needs) > 0:
+                self._request(_OF_PROBES)
+            elif not self._want_chunks():
                 return Poll.ready()
-            self._fetch = self._io.read_ranges_many_async(
-                [self._task.data_file.file_path], [self._needs.copy()]
-            )
-            self._state = _OF_CHUNKS
+        if self._state == _OF_PROBES:
+            var p = self._fetch.value().poll(cx)
+            if not p.is_ready():
+                return p
+            var probes = self._fetch.value().take()
+            self._fetch = None
+            self._opened.value().fill_probes(self._needs, probes[0])
+            if not self._want_chunks():
+                return Poll.ready()
         if self._state == _OF_CHUNKS:
             var p = self._fetch.value().poll(cx)
             if not p.is_ready():
@@ -1367,6 +1375,21 @@ struct _OpenFile(Future):
             self._opened.value().fill(self._needs, chunks[0])
             self._state = _OF_DONE
         return Poll.ready()
+
+    def _want_chunks(mut self) raises -> Bool:
+        """Asks for the chunks to decode; False, and done, if there are none."""
+        self._needs = self._opened.value().needed()
+        if len(self._needs) == 0:
+            self._state = _OF_DONE
+            return False
+        self._request(_OF_CHUNKS)
+        return True
+
+    def _request(mut self, state: Int) raises:
+        self._fetch = self._io.read_ranges_many_async(
+            [self._task.data_file.file_path], [self._needs.copy()]
+        )
+        self._state = state
 
     def take(mut self) raises -> OpenDataFile:
         return self._opened.take()
@@ -1419,7 +1442,8 @@ def _open_group(
     hi: Int,
 ) raises -> List[OpenDataFile]:
     """Tasks `lo` to `hi` opened and filled, ready to decode: their footers
-    in one round of requests, then all their chunks in the next."""
+    in one round of requests, then all their chunks in the next, with a round
+    between them if any has bloom filters or dictionaries worth probing."""
     if options.pipelined_open:
         return _open_group_pipelined(
             io,
@@ -1470,6 +1494,16 @@ def _open_group(
                 tail^,
             )
         )
+    var probes = List[List[ByteRange]](capacity=hi - lo)
+    var probing = False
+    for i in range(len(opened)):
+        probes.append(opened[i].probe_ranges())
+        probing = probing or len(probes[i]) > 0
+    if probing:
+        var found = io.read_ranges_many(locations, probes)
+        for i in range(len(opened)):
+            if len(probes[i]) > 0:
+                opened[i].fill_probes(probes[i], found[i])
     var needs = List[List[ByteRange]](capacity=hi - lo)
     for i in range(len(opened)):
         needs.append(opened[i].needed())

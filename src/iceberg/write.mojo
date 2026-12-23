@@ -20,6 +20,7 @@ from std.collections import Dict
 from std.memory import bitcast
 
 from parquet import (
+    BloomFilterOptions,
     ByteSink,
     ListSink,
     ParquetWriter,
@@ -117,6 +118,11 @@ from .types import (
     P_FLOAT,
     P_STRING,
     P_UUID,
+    TK_LIST,
+    TK_MAP,
+    TK_PRIMITIVE,
+    TK_STRUCT,
+    TypeStore,
 )
 from .util import uuid4, zero_pad
 from .variant import parse_variant_shredding
@@ -184,6 +190,28 @@ comptime PROP_VARIANT_INFERENCE_ROWS = String(
 inferred from (100)."""
 
 
+comptime PROP_BLOOM_PREFIX = String(
+    "write.parquet.bloom-filter-enabled.column."
+)
+"""Iceberg's property: `true` writes a Parquet bloom filter for the column
+named after the prefix (its full dotted name, as `Schema` gives it) into every
+data file. Anything but `true` (in any case) is false, as in Java. A name that
+is not a column is ignored, so that a dropped one never stops a write."""
+comptime PROP_BLOOM_FPP_PREFIX = String(
+    "write.parquet.bloom-filter-fpp.column."
+)
+"""Iceberg's property: the false-positive rate of that column's filters,
+between 0 and 1 (0.01). Read for enabled columns only, as in Java."""
+comptime PROP_BLOOM_NDV_PREFIX = String(
+    "write.parquet.bloom-filter-ndv.column."
+)
+"""Iceberg's property: the distinct values a row group is expected to hold.
+Unset, each filter is sized for the values its row group turns out to have."""
+comptime PROP_BLOOM_MAX_BYTES = String("write.parquet.bloom-filter-max-bytes")
+"""Iceberg's property: the largest filter, in bytes (1 MiB). Past that, the
+false-positive rate rises instead."""
+
+
 def codec_value(name: String) raises -> Int32:
     var n = name.lower()
     if n == "zstd":
@@ -236,6 +264,10 @@ struct WriteOptions(Copyable, Defaultable, Movable):
     var variant_inference_rows: Int
     """Rows of each file a shape is inferred from
     (`PROP_VARIANT_INFERENCE_ROWS`)."""
+    var bloom_filters: List[BloomFilterOptions]
+    """The columns to write bloom filters for, by full dotted Iceberg name.
+    None by default. Set from the `PROP_BLOOM_PREFIX` properties; see
+    `bloom_filter_leaves` for the columns that get none all the same."""
 
     def __init__(out self):
         self.codec = String("zstd")
@@ -248,6 +280,7 @@ struct WriteOptions(Copyable, Defaultable, Movable):
         self.variant_shredding = Dict[String, VariantShredding]()
         self.shred_variants = False
         self.variant_inference_rows = DEFAULT_INFERENCE_ROWS
+        self.bloom_filters = List[BloomFilterOptions]()
 
     @staticmethod
     def from_properties(properties: Dict[String, String]) raises -> Self:
@@ -296,7 +329,72 @@ struct WriteOptions(Copyable, Defaultable, Movable):
                         + "': "
                         + String(e)
                     )
+        o.bloom_filters = _bloom_properties(properties)
         return o^
+
+    def for_deletes(self) -> Self:
+        """These options for a delete file, which gets no bloom filters:
+        nothing probes one, and the properties name the table's columns."""
+        var o = self.copy()
+        o.bloom_filters = List[BloomFilterOptions]()
+        return o^
+
+
+def _bloom_properties(
+    properties: Dict[String, String]
+) raises -> List[BloomFilterOptions]:
+    var out = List[BloomFilterOptions]()
+    for entry in properties.items():
+        if not entry.key.startswith(PROP_BLOOM_PREFIX):
+            continue
+        if entry.value.lower() != "true":
+            continue
+        var column = String(entry.key.removeprefix(PROP_BLOOM_PREFIX))
+        var o = BloomFilterOptions(column)
+        var fpp = PROP_BLOOM_FPP_PREFIX + column
+        if fpp in properties:
+            var v = -1.0
+            try:
+                v = Float64(properties[fpp])
+            except:
+                pass
+            if not (v > 0 and v < 1):
+                raise _bad_property(
+                    fpp, properties[fpp], "a number between 0 and 1"
+                )
+            o.fpp = v
+        var ndv = PROP_BLOOM_NDV_PREFIX + column
+        if ndv in properties:
+            o.ndv = _positive(ndv, properties[ndv])
+        if PROP_BLOOM_MAX_BYTES in properties:
+            o.max_bytes = _positive(
+                PROP_BLOOM_MAX_BYTES, properties[PROP_BLOOM_MAX_BYTES]
+            )
+        out.append(o^)
+    return out^
+
+
+def _positive(name: String, raw: String) raises -> Int:
+    var n = 0
+    try:
+        n = Int(raw)
+    except:
+        pass
+    if n < 1:
+        raise _bad_property(name, raw, "a positive number")
+    return n
+
+
+def _bad_property(name: String, raw: String, wanted: String) -> Error:
+    return Error(
+        "iceberg: table property '"
+        + name
+        + "' must be "
+        + wanted
+        + ", not '"
+        + raw
+        + "'"
+    )
 
 
 # ── bound truncation ────────────────────────────────────────────────────────
@@ -831,6 +929,96 @@ def check_variant_shredding(schema: Schema, options: WriteOptions) raises:
                 )
 
 
+def bloom_filter_leaves(
+    schema: Schema, wanted: List[BloomFilterOptions]
+) raises -> List[BloomFilterOptions]:
+    """`wanted`, from Iceberg column names to the paths of the Parquet leaves
+    they are written as. Left out, without an error:
+
+    - a name that is not a column, or is a struct, a list, a map or a variant;
+    - `boolean`, for which Parquet has no filter;
+    - `decimal` of precision up to 36. Every decimal is written here as 16
+      fixed bytes, and a filter hashes what is stored; Iceberg Java hashes the
+      fewest bytes the precision needs, whatever the file says, and would take
+      a value that is there for absent.
+    """
+    var out = List[BloomFilterOptions]()
+    if len(wanted) == 0 or schema.root < 0:
+        return out^
+    var names = List[String]()
+    var paths = List[String]()
+    var types = List[Int]()
+    _leaf_paths(schema.store, schema.root, "", "", names, paths, types)
+    for ref w in wanted:
+        for k in range(len(names)):
+            if names[k] != w.column:
+                continue
+            ref t = schema.store.nodes[types[k]]
+            if (
+                schema.store.is_variant(types[k])
+                or t.prim == P_BOOLEAN
+                or (t.prim == P_DECIMAL and t.precision <= 36)
+            ):
+                break
+            var o = w.copy()
+            o.column = paths[k]
+            out.append(o^)
+            break
+    return out^
+
+
+def _leaf_paths(
+    store: TypeStore,
+    ti: Int,
+    name: String,
+    path: String,
+    mut names: List[String],
+    mut paths: List[String],
+    mut types: List[Int],
+):
+    """Every primitive under type `ti`: its Iceberg name, its Parquet path and
+    its type. The two differ under a list and a map."""
+    ref t = store.nodes[ti]
+    if t.kind == TK_PRIMITIVE:
+        names.append(name)
+        paths.append(path)
+        types.append(ti)
+    elif t.kind == TK_STRUCT:
+        var dot = "" if name == "" else "."
+        for k in range(len(t.fields)):
+            ref f = t.fields[k]
+            _leaf_paths(
+                store,
+                f.type,
+                String(name, dot, f.name),
+                String(path, dot, f.name),
+                names,
+                paths,
+                types,
+            )
+    elif t.kind == TK_LIST:
+        _leaf_paths(
+            store,
+            t.element,
+            name + ".element",
+            path + ".list.element",
+            names,
+            paths,
+            types,
+        )
+    elif t.kind == TK_MAP:
+        for part in [(String(".key"), t.key), (String(".value"), t.value)]:
+            _leaf_paths(
+                store,
+                part[1],
+                name + part[0],
+                path + ".key_value" + part[0],
+                names,
+                paths,
+                types,
+            )
+
+
 def _write_parquet_to[
     S: ByteSink
 ](
@@ -847,6 +1035,7 @@ def _write_parquet_to[
     opts.compression_level = options.compression_level
     opts.use_dictionary = options.use_dictionary
     opts.num_workers = options.num_workers
+    opts.bloom_filters = bloom_filter_leaves(schema, options.bloom_filters)
     var writer = ParquetWriter[AllCodecs](opts^)
     writer.add_metadata("iceberg.schema", schema.to_json())
     writer.write_batch_to(arena, roots, sink)

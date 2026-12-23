@@ -246,12 +246,19 @@ struct FileIO(Copyable, Movable):
             offset, length
         )
 
+    def _count_ranges(self, ranges: List[ByteRange]):
+        """What was asked for: coalescing may fetch the gaps too, in fewer
+        requests."""
+        self._counts[].ranged_reads += len(ranges)
+        for ref r in ranges:
+            self._counts[].bytes_read += r.length
+
     def read_ranges(
         self, location: String, ranges: List[ByteRange]
     ) raises -> List[List[UInt8]]:
         """Several ranges of one file, in order. On object storage nearby
         ranges are coalesced and the rest fetched at once."""
-        self._counts[].ranged_reads += len(ranges)
+        self._count_ranges(ranges)
         return self.resolver.new_input(self.absolute(location)).read_ranges(
             ranges
         )
@@ -265,7 +272,7 @@ struct FileIO(Copyable, Movable):
         for ref loc in locations:
             abs.append(self.absolute(loc))
         for ref r in ranges:
-            self._counts[].ranged_reads += len(r)
+            self._count_ranges(r)
         return self.resolver.read_ranges_many(abs, ranges)
 
     def read_ranges_many_async(
@@ -278,7 +285,7 @@ struct FileIO(Copyable, Movable):
         for ref loc in locations:
             abs.append(self.absolute(loc))
         for ref r in ranges:
-            self._counts[].ranged_reads += len(r)
+            self._count_ranges(r)
         return ReadRangesMany(self.resolver, abs^, ranges.copy())
 
     def read_all_many(

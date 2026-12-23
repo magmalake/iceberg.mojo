@@ -48,19 +48,10 @@ from std.sys.info import CompilationTarget
 
 from parquet import (
     ParquetReader,
-    Predicate,
     RecordBatch,
     footer_only_buffer,
     footer_start_of,
 )
-from parquet.reader import (
-    OP_EQ as OP_EQ_PQ,
-    OP_GE as OP_GE_PQ,
-    OP_GT as OP_GT_PQ,
-    OP_LE as OP_LE_PQ,
-    OP_LT as OP_LT_PQ,
-)
-from parquet.stats import SV_NONE, ScalarValue
 from parquet.arrow import (
     AT_BINARY,
     AT_DATE32,
@@ -129,6 +120,14 @@ from .nested import (
     subtree_copy,
     take_subtree,
 )
+from .prune import (
+    GroupProbes,
+    PROBE_MIN_REMOTE_BYTES,
+    group_bytes,
+    plan_probes,
+    predicates_for,
+    without,
+)
 from .kernels import (
     CMP_BYTES,
     CMP_FLOAT,
@@ -164,23 +163,12 @@ from .schema import Schema
 from .transforms import PartitionSpec, T_IDENTITY
 from .types import (
     NestedField,
-    P_BINARY,
-    P_BOOLEAN,
-    P_DATE,
-    P_DECIMAL,
     P_DOUBLE,
-    P_FIXED,
     P_FLOAT,
     P_INT,
     P_LONG,
     P_STRING,
-    P_TIME,
-    P_TIMESTAMP,
-    P_TIMESTAMPTZ,
-    P_TIMESTAMPTZ_NS,
-    P_TIMESTAMP_NS,
     P_UNKNOWN,
-    P_UUID,
     P_VARIANT,
     TK_PRIMITIVE,
     TypeStore,
@@ -1230,6 +1218,10 @@ struct ScanOptions(Copyable, Defaultable, Movable):
     var verify_crc: Bool
     var prune: Bool
     """Use the residual to drop row groups and pages before decoding."""
+    var probe: Bool
+    """With `prune`, also look into the bloom filter, or the dictionary, of a
+    row group that statistics cannot rule out for an `=` or `in` predicate.
+    See `iceberg.prune`. On by default; the rows do not change either way."""
     var lazy: Bool
     """Retained, and no longer read.
 
@@ -1320,6 +1312,7 @@ struct ScanOptions(Copyable, Defaultable, Movable):
         self.limit = -1
         self.verify_crc = False
         self.prune = True
+        self.probe = True
         self.lazy = False
         self.num_workers = 1
         self.split_size = 0
@@ -1788,7 +1781,12 @@ struct OpenDataFile(Movable):
     var plans: List[_ColumnPlan]
     var file_fields: List[Int]
     var leaves: List[_LeafPlan]
-    var task_groups: List[Int]
+    var groups: List[Int]
+    """The row groups to decode: the task's, less those already ruled out."""
+    var probes: List[GroupProbes]
+    """Those of `groups` that `probe_ranges` would settle."""
+    var probed: List[ByteRange]
+    """The probed bytes, already in the reader's buffer."""
     var deleted: List[Bool]
 
     def __init__(
@@ -1805,7 +1803,7 @@ struct OpenDataFile(Movable):
         var plans: List[_ColumnPlan],
         var file_fields: List[Int],
         var leaves: List[_LeafPlan],
-        var task_groups: List[Int],
+        var groups: List[Int],
         var deleted: List[Bool],
     ):
         self.data_file = data_file^
@@ -1820,8 +1818,104 @@ struct OpenDataFile(Movable):
         self.plans = plans^
         self.file_fields = file_fields^
         self.leaves = leaves^
-        self.task_groups = task_groups^
+        self.groups = groups^
+        self.probes = List[GroupProbes]()
+        self.probed = List[ByteRange]()
         self.deleted = deleted^
+
+    def prune(
+        mut self,
+        tail: List[UInt8],
+        tail_start: Int,
+        local: Bool,
+        options: ScanOptions,
+    ) raises:
+        """Drops the row groups the filter cannot match: by statistics, then
+        by the bloom filters and dictionaries whose bytes are here, `tail`
+        being the file from `tail_start` on. `probe_ranges` then has the ones
+        that are worth a request."""
+        if not options.prune or len(self.file_fields) == 0 or self.trivial:
+            return
+        var preds = predicates_for(
+            self.residual, self.residual.root, self.reader
+        )
+        if len(preds) > 0:
+            _ = self.reader.prune_row_groups(preds)
+            self.groups = self.reader._row_groups.copy()
+        if not options.probe:
+            return
+        # A whole file is all here.
+        var have_from = tail_start if self.sparse else 0
+        var plan = plan_probes(
+            self.residual, self.reader, self.groups, have_from
+        )
+        self.groups = plan.groups.copy()
+        var now = List[GroupProbes]()
+        for ref gp in plan.open:
+            var ranges = gp.ranges()
+            var here = True
+            for ref r in ranges:
+                if r.offset < have_from:
+                    here = False
+            if not here:
+                self.probes.append(gp.copy())
+                continue
+            if self.sparse:
+                for ref r in ranges:
+                    var at = r.offset - tail_start
+                    self._put(r, Span(tail)[at : at + r.length])
+            now.append(gp.copy())
+        self._settle(now)
+        if (
+            not local
+            and group_bytes(self.reader, self.probes) < PROBE_MIN_REMOTE_BYTES
+        ):
+            self.probes = List[GroupProbes]()
+
+    def probe_ranges(self) -> List[ByteRange]:
+        """The bloom filters and dictionaries to fetch and `fill_probes`
+        before `needed` is asked; none, when no probe is worth a request."""
+        var out = List[ByteRange]()
+        for ref gp in self.probes:
+            for ref r in gp.ranges():
+                var seen = False
+                for ref o in out:
+                    if o.offset == r.offset and o.length == r.length:
+                        seen = True
+                if not seen:
+                    out.append(ByteRange(r.offset, r.length))
+        return out^
+
+    def fill_probes(
+        mut self, ranges: List[ByteRange], bufs: List[List[UInt8]]
+    ) raises:
+        """Takes the fetched `probe_ranges()`, and drops the row groups they
+        rule out."""
+        for k in range(len(ranges)):
+            self._put(ranges[k], Span(bufs[k]))
+        var probes = List[GroupProbes]()
+        swap(probes, self.probes)
+        self._settle(probes)
+
+    def _settle(mut self, probes: List[GroupProbes]) raises:
+        var drop = List[Int]()
+        for ref gp in probes:
+            if not gp.might_match(self.residual, self.reader):
+                drop.append(gp.group)
+        var keep = List[Int]()
+        for g in self.groups:
+            if not _contains(drop, g):
+                keep.append(g)
+        self.groups = keep^
+        self.reader.select_row_groups(self.groups.copy())
+
+    def _put(mut self, at: ByteRange, data: Span[UInt8, _]) raises:
+        """Writes fetched bytes where the reader looks for them."""
+        if self.buffer.size > 0:
+            self.buffer.write(at.offset, data)
+        else:
+            self.reader.fill_range(at.offset, data)
+        self.probed.append(ByteRange(at.offset, at.length))
 
     def needed(self) raises -> List[ByteRange]:
         """The byte ranges to fetch and `fill` before `decode`: exactly what
@@ -1835,15 +1929,12 @@ struct OpenDataFile(Movable):
         var ranges = self.reader.needed_byte_ranges()
         for k in range(len(ranges)):
             out.append(ByteRange(ranges[k][0], ranges[k][1]))
-        return out^
+        return without(out, self.probed)
 
     def fill(mut self, ranges: List[ByteRange], bufs: List[List[UInt8]]) raises:
         """Writes the fetched `needed()` ranges into the reader's buffer."""
         for k in range(len(ranges)):
-            if self.buffer.size > 0:
-                self.buffer.write(ranges[k].offset, Span(bufs[k]))
-            else:
-                self.reader.fill_range(ranges[k].offset, Span(bufs[k]))
+            self._put(ranges[k], Span(bufs[k]))
         self.sparse = False
 
     def decode(
@@ -1862,7 +1953,7 @@ struct OpenDataFile(Movable):
         ref plans = self.plans
         ref file_fields = self.file_fields
         ref leaves = self.leaves
-        ref task_groups = self.task_groups
+        ref groups = self.groups
         ref deleted = self.deleted
 
         # Which columns need a materialised array: everything projected, plus the
@@ -1888,30 +1979,6 @@ struct OpenDataFile(Movable):
             meta_columns
         )
 
-        # The row groups this task owns. `split_offsets[i]` is the file offset of
-        # row group `i`, so a task covering [start, start+length) takes exactly
-        # the groups whose offset falls inside it. Assigning by the group's
-        # *start* is what makes a split a partition: every group belongs to one
-        # task, so no row is read twice and none is skipped.
-        #
-        # This narrows the list the read loop below iterates, which is the only
-        # thing that decides what gets decoded — the loop re-selects one group at
-        # a time, so a `select_row_groups` here would be overwritten.
-        #
-        # `length == 0` means the whole file: an unsplit task, and every direct
-        # caller.
-        var groups = List[Int]()
-        if len(task_groups) > 0:
-            groups = task_groups.copy()
-        else:
-            for g in range(reader.num_row_groups()):
-                groups.append(g)
-        if options.prune and len(file_fields) > 0:
-            var preds = _predicates_for(residual, residual.root, reader, schema)
-            if len(preds) > 0:
-                _ = reader.prune_row_groups(preds)
-                groups = reader._row_groups.copy()
-
         var starts = List[Int64]()
         var at_row: Int64 = 0
         for g in range(reader.num_row_groups()):
@@ -1925,9 +1992,7 @@ struct OpenDataFile(Movable):
             var g = groups[gi]
             reader.select_row_groups([g])
             if options.prune and not need_positions and len(file_fields) > 0:
-                var preds = _predicates_for(
-                    residual, residual.root, reader, schema
-                )
+                var preds = predicates_for(residual, residual.root, reader)
                 if len(preds) > 0:
                     _ = reader.prune_pages(preds)
             var pos = starts[g]
@@ -2251,7 +2316,10 @@ def open_data_file(
     )
     var sparse = False
     var buffer = SparseFile()
-    var whole = _load_footer(io, data_file, sparse, buffer, is_split, tail^)
+    var tail_start = 0
+    var whole = _load_footer(
+        io, data_file, sparse, buffer, is_split, tail, tail_start
+    )
     var reader: ParquetReader[AllCodecs]
     if buffer.size > 0:
         reader = ParquetReader[AllCodecs].from_span(buffer.bytes())
@@ -2272,6 +2340,8 @@ def open_data_file(
     # axis is using, so this is the remainder and the two cannot oversubscribe;
     # a direct caller of `read_data_file` reads one file and gets all of it.
     reader.num_workers = options.num_workers
+    # Probed before the chunks are fetched, or not at all (`prune`).
+    reader.fetch_bloom_filters = False
 
     # ── column projection, in the spec's order ─────────────────────────────
     var plans = List[_ColumnPlan]()
@@ -2446,8 +2516,10 @@ def open_data_file(
     var task_groups = _split_row_groups(
         data_file, start, length, reader.num_row_groups()
     )
-    if len(task_groups) > 0:
-        reader.select_row_groups(task_groups.copy())
+    if len(task_groups) == 0:
+        for g in range(reader.num_row_groups()):
+            task_groups.append(g)
+    reader.select_row_groups(task_groups.copy())
 
     # One flag per row of the *file*, so only when a position delete or a
     # deletion vector can set one: built for every task, it cost each split
@@ -2467,7 +2539,7 @@ def open_data_file(
                 options,
             )
             break
-    return OpenDataFile(
+    var f = OpenDataFile(
         data_file.copy(),
         reader^,
         buffer^,
@@ -2483,6 +2555,8 @@ def open_data_file(
         task_groups^,
         deleted^,
     )
+    f.prune(tail, tail_start, io.is_local(data_file.file_path), options)
+    return f^
 
 
 def read_data_file(
@@ -2529,6 +2603,9 @@ def read_data_file(
         start,
         length,
     )
+    var probes = f.probe_ranges()
+    if len(probes) > 0:
+        f.fill_probes(probes, io.read_ranges(data_file.file_path, probes))
     # All the chunks in one call: on object storage the nearby ones are
     # coalesced and the rest fetched at once, not one after another.
     var want = f.needed()
@@ -2697,7 +2774,8 @@ def _load_footer(
     mut sparse: Bool,
     mut buffer: SparseFile,
     mapped: Bool,
-    var tail: List[UInt8] = List[UInt8](),
+    mut tail: List[UInt8],
+    mut tail_start: Int,
 ) raises -> List[UInt8]:
     """A file-length buffer holding the footer, ready to be filled in: in
     `buffer` when `mapped`, returned otherwise.
@@ -2707,6 +2785,9 @@ def _load_footer(
     resolve a projection against it. The
     chunks that projection reaches are fetched afterwards, by the caller,
     through `OpenDataFile.fill`.
+
+    `tail` is that request's answer if the caller has made it, and holds it
+    on return if not; `tail_start` comes back as its file offset.
 
     `sparse` comes back True when the buffer holds the footer alone and the
     chunks still have to be fetched, and False when anything unexpected about
@@ -2734,6 +2815,7 @@ def _load_footer(
     if footer_start < 0:
         return io.read_all(data_file.file_path)
     var footer: List[UInt8]
+    tail_start = size - want
     if footer_start >= size - want:
         footer = List[UInt8](Span(tail)[footer_start - (size - want) : want])
     else:
@@ -2753,89 +2835,3 @@ def _load_footer(
     buffer.write(0, Span(magic))
     buffer.write(footer_start, Span(footer))
     return List[UInt8]()
-
-
-# ── statistics predicates ───────────────────────────────────────────────────
-def _predicates_for(
-    e: Expr, i: Int, reader: ParquetReader[AllCodecs], schema: Schema
-) raises -> List[Predicate]:
-    """The conjunction of simple comparisons the Parquet reader can prune on.
-
-    Only the top-level `AND` chain contributes: a disjunction proves nothing
-    about a page. `!=` and `not-in` are excluded for the same reason the
-    metrics evaluator excludes them — a bound is not a value that occurs.
-    """
-    var out = List[Predicate]()
-    _collect_predicates(e, i, reader, schema, out)
-    return out^
-
-
-def _collect_predicates(
-    e: Expr,
-    i: Int,
-    reader: ParquetReader[AllCodecs],
-    schema: Schema,
-    mut out: List[Predicate],
-) raises:
-    if i < 0:
-        return
-    ref n = e.nodes[i]
-    if n.op == OP_AND:
-        _collect_predicates(e, n.left, reader, schema, out)
-        _collect_predicates(e, n.right, reader, schema, out)
-        return
-    var op: Int
-    if n.op == OP_EQ:
-        op = OP_EQ_PQ
-    elif n.op == OP_LT:
-        op = OP_LT_PQ
-    elif n.op == OP_LT_EQ:
-        op = OP_LE_PQ
-    elif n.op == OP_GT:
-        op = OP_GT_PQ
-    elif n.op == OP_GT_EQ:
-        op = OP_GE_PQ
-    else:
-        return
-    if n.field_id < 0 or len(n.lits) == 0:
-        return
-    var idx = reader.schema.field_by_id(Int32(n.field_id))
-    if idx < 0:
-        return
-    # By the leaf's *dotted path*, so a struct field prunes on its own
-    # statistics and never on a top-level column that happens to share its
-    # name.
-    var lf = reader.schema.fields[idx].leaf
-    if lf < 0:
-        return
-    var v = _scalar_of(n.lits[0])
-    if v.kind == SV_NONE:
-        return
-    out.append(Predicate(reader.schema.leaves[lf].dotted(), op, v^))
-
-
-def _scalar_of(d: Datum) raises -> ScalarValue:
-    if not d.valid:
-        return ScalarValue()
-    if d.kind == P_BOOLEAN:
-        return ScalarValue.of_bool(d.i != 0)
-    if d.kind == P_FLOAT or d.kind == P_DOUBLE:
-        return ScalarValue.of_float(d.f)
-    if d.kind == P_STRING:
-        return ScalarValue.of_bytes(d.s.as_bytes())
-    if d.kind == P_BINARY or d.kind == P_FIXED or d.kind == P_UUID:
-        return ScalarValue.of_bytes(Span(d.b))
-    if d.kind == P_DECIMAL:
-        return ScalarValue()
-    if (
-        d.kind == P_INT
-        or d.kind == P_LONG
-        or d.kind == P_DATE
-        or d.kind == P_TIME
-        or d.kind == P_TIMESTAMP
-        or d.kind == P_TIMESTAMPTZ
-        or d.kind == P_TIMESTAMP_NS
-        or d.kind == P_TIMESTAMPTZ_NS
-    ):
-        return ScalarValue.of_int(d.i)
-    return ScalarValue()

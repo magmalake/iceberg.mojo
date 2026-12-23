@@ -464,7 +464,7 @@ def write_position_deletes(
         var columns = List[ColumnTree]()
         columns.append(ColumnTree(paths.build()))
         columns.append(ColumnTree(positions.build()))
-        var data = write_parquet(columns, delete_schema, options)
+        var data = write_parquet(columns, delete_schema, options.for_deletes())
         var dir = join_path(location, "data")
         var rel = partition_path(spec, partitions[g])
         if rel != "":
@@ -1278,7 +1278,7 @@ def write_equality_deletes(
     var columns = align_batch(rows, sub)
     if rows.num_rows == 0:
         raise Error("iceberg: an equality delete file needs at least one row")
-    var data = write_parquet(columns, sub, options)
+    var data = write_parquet(columns, sub, options.for_deletes())
     var name = "00000-0-equality-deletes-" + uuid4() + ".parquet"
     var path = join_path(join_path(location, "data"), name)
     io.write_all(path, Span(data))

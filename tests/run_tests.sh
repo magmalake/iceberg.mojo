@@ -44,7 +44,26 @@ mkdir -p build
 
 echo "== building tests"
 mojo build tests/iceberg_test.mojo $ICEBERG_INCLUDES -o build/iceberg-test || exit 1
-mojo build tests/theta_test.mojo $ICEBERG_INCLUDES -o build/theta-test || exit 1
+# Theta and pruning share a binary, so that the library is compiled once for
+# both. Its main names each test: `__functions_in_module()` of an imported file
+# can come back incomplete, and a test that is not listed would go unnoticed.
+{
+    echo 'from std.testing import TestSuite'
+    for m in theta prune; do
+        for t in $(sed -n 's/^def \(test_[a-z0-9_]*\)().*/\1/p' "tests/${m}_test.mojo"); do
+            echo "from ${m}_test import $t as ${m}__$t"
+        done
+    done
+    echo 'def main() raises:'
+    echo '    var suite = TestSuite()'
+    for m in theta prune; do
+        for t in $(sed -n 's/^def \(test_[a-z0-9_]*\)().*/\1/p' "tests/${m}_test.mojo"); do
+            echo "    suite.test[${m}__$t]()"
+        done
+    done
+    echo '    suite^.run()'
+} > build/small_tests.mojo
+mojo build build/small_tests.mojo -I tests $ICEBERG_INCLUDES -o build/small-tests || exit 1
 mojo build tests/glue_test.mojo $ICEBERG_INCLUDES -o build/glue-test || exit 1
 
 # ── PostgreSQL ─────────────────────────────────────────────────────────────
@@ -174,8 +193,8 @@ status=$?
 echo "== running the scan memory check"
 ./build/iceberg-test --scan-memory "$WORK/scan-memory" || status=1
 rm -rf "$WORK/scan-memory"
-echo "== running theta sketch and table statistics tests"
-./build/theta-test || status=1
+echo "== running theta sketch, table statistics and pruning tests"
+./build/small-tests || status=1
 echo "== running SigV4 and Glue catalog tests"
 ./build/glue-test || status=1
 exit $status
