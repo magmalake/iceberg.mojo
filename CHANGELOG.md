@@ -10,6 +10,8 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-23
+
 ### Added
 
 - `=` and `in` rule out row groups by their Parquet bloom filters, and by their
