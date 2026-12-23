@@ -187,6 +187,7 @@ self-checked — the expected values come from them, never from this code. See
 | **(x′)** Nested columns **we write** — rows, and per-leaf metrics | PyIceberg **and** DuckDB, against the JSON the writer was fed | ✅ **4 / 4 tables** (v2, v3, `identity(addr.city)`, `bucket[4](addr.zip)`), 12 rows each, cell-exact both ways; `value_counts` and `null_value_counts` for all **8 nested leaves** equal to the level records the rows imply |
 | **(x″)** Delete and overwrite on a nested table | itself, cell by cell, before and after | ✅ a v3 **deletion vector** and a **copy-on-write rewrite** over struct + list + map columns leave every surviving row byte-identical; `overwrite`, `identity(addr.city)` and `bucket[4](addr.zip)` all round-trip |
 | **(x‴)** `variant` columns **we write** (v3), and a variant table **DuckDB** wrote, read here | DuckDB 1.5.5 (`iceberg_scan` and `read_parquet`) and fastavro; PyIceberg 0.11.1 has no variant type and refuses the metadata | ✅ 3 tables of ours (top level, in a struct, as a list element; a deletion vector and a copy-on-write rewrite) read by DuckDB as the JSON they were written from, with counts and no bounds in the manifests; DuckDB's own table — **shredded** files and a deletion vector of its own — read here as DuckDB reads it; 3 more of ours **shredded** — `v` to a given shape, the variants in the struct and the list by their dotted names, and every variant to the shape inferred from the data (`write.parquet.shred-variants`) — read by DuckDB the same way, their `typed_value` columns checked with pyarrow and their per-path bounds checked against every value of each file (`tools/verify_variant.py`) |
+| **(x⁗)** **Bloom filters** we write, and those other writers wrote | DuckDB 1.5.5 (`parquet_bloom_probe`) on ours; pyarrow 25.0.1 and DuckDB 2.0.1 as writers | ✅ DuckDB finds every value we wrote on 9 types and, decimals aside, excludes nearly every other (its 1.5.5 cannot probe `binary`: see [Bloom filters](#bloom-filters)); two files with 27 filters each, by pyarrow and by DuckDB, prune here to the row group that has the value. PyIceberg does not read bloom filters: it reads the same rows with them there |
 | **(y)** A nested scan over the **Arrow C Data Interface** | `pyarrow.Array._import_from_c` | ✅ **20 columns** across 4 tables imported into pyarrow and equal to PyIceberg's own read — structs, lists and maps with their children |
 | **(z)** Metadata tables — `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests`, `files` | PyIceberg `table.inspect` | ✅ **72 / 72** (12 tables × 6), column by column: name, Arrow type, nullability and every cell |
 | **(z′)** Branches and tags **we make and write to** — ref types, snapshots, retention, each ref's rows; and refs **PyIceberg** made, read by us | PyIceberg **and** DuckDB | ✅ **2 / 2 tables** (v2, v3) with 6 refs each after an expiry; 3 PyIceberg refs over the filesystem and 3 over the SQL catalog read back alike |
@@ -252,7 +253,14 @@ unknown transforms).
   done.
 - **Pruning** — row groups and pages by the residual, using Parquet statistics
   — with one rule: positions must be exact, so page pruning is skipped whenever
-  a row position matters (a delete, `_pos`, or `_row_id`).
+  a row position matters (a delete, `_pos`, or `_row_id`). Row groups are
+  ruled out before their chunks are fetched.
+- **Bloom filters and dictionaries**, for `=` and `in`, where min/max straddle
+  the value, as they nearly always do on an id. A chunk's Parquet bloom filter,
+  or its dictionary when every data page certainly uses it, can prove that no
+  row of the row group matches. Combinations with `and` and `or` prune when
+  they are false as a whole; `!=`, `not-in`, `not`, ranges and null tests never
+  prune this way. See [Bloom filters](#bloom-filters).
 - **Metadata columns** on request: `_file`, `_pos`, `_spec_id`, `_partition`,
   `_last_updated_sequence_number`, and v3's `_row_id` through `first_row_id`
   inheritance.
@@ -303,6 +311,8 @@ _ = tx.commit()
   turns dictionary encoding off (any other value leaves it on; the writer still
   decides per column chunk whether a dictionary pays). `WriteOptions` has the
   same fields as `compression_level` and `use_dictionary`.
+  `write.parquet.bloom-filter-enabled.column.<name>=true` writes [bloom
+  filters](#bloom-filters).
 - **Nested columns.** A struct, list or map column is aligned child by child
   **by field id**, so a batch whose struct has its fields in another order,
   under other names, or one field short still lines up with the table. The
@@ -1320,6 +1330,75 @@ file to pyarrow, which uses its own thread pool. Against a single pyarrow
 thread the same four files decode in 26.8 ms, so the comparable single-core
 gap on the full scan is about 1.3×, and at four workers about 1.5×.
 
+### Bloom filters
+
+Off by default. Set these table properties, with the column's full dotted name
+(`id`, `user.email`, `tags.element`, `m.key`), or `WriteOptions.bloom_filters`:
+
+| property | default | |
+|---|---|---|
+| `write.parquet.bloom-filter-enabled.column.<name>` | unset | `true` writes a filter for the column into every row group of every new data file |
+| `write.parquet.bloom-filter-fpp.column.<name>` | 0.01 | the false-positive rate |
+| `write.parquet.bloom-filter-ndv.column.<name>` | unset | distinct values to size for; unset, the row group's own |
+| `write.parquet.bloom-filter-max-bytes` | 1048576 | the largest filter; past it the false-positive rate rises |
+
+These are Iceberg's own. `write.parquet.bloom-filter-adaptive-enabled` is
+ignored: a filter without an `ndv` is always sized by what the row group holds.
+A renamed column needs the property under its new name. Delete files get no
+filters.
+
+**What prunes.** `=` and `in` on `int`, `long`, `float`, `double`, `date`,
+`time`, `timestamp`, `timestamptz`, their `_ns` forms, `string`, `binary`,
+`uuid`, `fixed` and `decimal`, at the top level or in a struct, also in a file
+from before `int` → `long`, `float` → `double` or a wider decimal. **What does
+not**, and reads the row group instead: `boolean` (Parquet has no filter for
+it), NaN, a file whose times are in another unit than the column's or `INT96`,
+a decimal at another scale or in a `BYTE_ARRAY`, a file without field ids, and
+any filter that is corrupt, empty or of an unknown kind.
+
+**Decimals.** A filter is written for a decimal of precision 37 or 38 only. This
+library stores every decimal in 16 bytes and a filter hashes the stored bytes;
+Iceberg Java hashes the fewest bytes the precision needs, so on our files it
+would take a value that is there for absent. Filters other engines wrote on
+decimals are read.
+
+**`binary`, `fixed` and DuckDB.** DuckDB before 2.0 loses rows when it filters a
+`binary` column that has a bloom filter, whoever wrote the file: it hashes the
+escaped text of the literal (seen with 1.5.5 on a pyarrow file; 2.0.1 is
+right). Leave the filter off such columns if an older DuckDB reads the table.
+
+**When a filter is read.** Only after min/max left the row group open, only if
+an absent value would drop it, and only if the filter is at most half of what
+the row group's selected chunks weigh. On object storage the filters of a file
+cost one more round trip, so a file whose open row groups add up to less than
+1 MiB is read without, unless the filters came with the footer (its last
+512 KiB are fetched in one request, and filters sit just before it).
+`ScanOptions.probe = False` turns this off.
+
+**What it buys.** `pixi run bench-bloom` looks up one random UUID in 4 million
+rows: four files of four row groups, `id uuid, account long, amount double,
+note string`, filters on `id` and `account`. Min/max rule out none of the 16 row
+groups. One thread, M4; the median of 7 runs of 20 lookups, every run within 8%
+of it for local files and 5% for the object store. The object store is a server
+on 127.0.0.1 that waits 20 ms before each answer and has no bandwidth limit, so
+its MB cost less time than a real one's.
+
+| lookup | | MB read | local files | object store |
+|---|---|---|---|---|
+| an id that is there, all columns | no filters | 182.7 | 226 ms | 380 ms |
+| | **filters** | **21.8** (28.1) | **15.7 ms** | **207 ms** |
+| the same, `account` only | no filters | 98.1 | 30.9 ms | 174 ms |
+| | **filters** | **16.5** (22.8) | **3.3 ms** | 175 ms |
+| an id that is nowhere, all columns | no filters | 182.7 | 231 ms | 377 ms |
+| | **filters** | **10.5** (16.8) | **1.3 ms** | **132 ms** |
+
+(In brackets, the object store's own count: nearby ranges are fetched as one,
+gaps included.) The second pair is the case to know about: with few bytes to
+save and a fast network, the extra round trip eats the gain. The filters add
+9.3% to these files (180.6 MB to 197.4 MB) and about 1% to the time of writing
+them: 1.195 s without (1.171 to 1.196) and 1.203 s with (1.201 to 1.219), three
+runs each.
+
 ### Where the 163 ms was
 
 `pixi run profile` splits a scan into stages, so a fix can be aimed rather than
@@ -1713,6 +1792,7 @@ pixi run test              # starts the REST mock, MinIO and
                            # a throwaway PostgreSQL server
 pixi run cli               # builds build/iceberg-mojo
 pixi run bench             # scans and appends, against PyIceberg
+pixi run bench-bloom       # point lookups with and without bloom filters
 pixi run profile           # per-stage profile of a scan: where the time goes
 pixi run verify-writes     # writes 10 tables; PyIceberg and DuckDB read them
 pixi run verify-sql-catalog # SqlCatalog vs PyIceberg's, both directions
@@ -1756,7 +1836,8 @@ reads them, so CI still checks that we read Spark's files.
 | `iceberg.stats` | `write_table_stats`, `with_statistics`, `set_statistics_body`, `column_ndv`, `read_column_sketch` |
 | `iceberg.kernels` | the columnar kernels: `cast_array`, `constant_array`, `filter_array`, `concat_into` |
 | `iceberg.nested` | the same kernels for a struct/list/map tree: `cast_column`, `filter_tree`, `concat_tree`, `cell_json`, `flatten_leaf` |
-| `iceberg.read` | `ScanResult`, `ScanOptions` (`limit`, `lazy`, `prune`, `batch_size`, `num_workers`), `NameMapping`, the metadata columns |
+| `iceberg.read` | `ScanResult`, `ScanOptions` (`limit`, `lazy`, `prune`, `probe`, `batch_size`, `num_workers`), `NameMapping`, the metadata columns |
+| `iceberg.prune` | `stored_forms`, `plan_probes` — row groups ruled out by bloom filters and dictionaries |
 | `iceberg.batch` | `ColumnBuilder` (`list<primitive>` too), `NestedBuilder`, `batch_of`, `batch_of_columns` — Mojo values to an Arrow batch; `list_at`, `strings_at`, `ints_at`, `floats_at`, `bools_at` — a list cell back |
 | `iceberg.write` | `write_data_files`, `WriteOptions`, bound truncation, partition paths |
 | `iceberg.manifest_write` | `write_manifest`, `write_manifest_list`, the per-version Avro schemas |

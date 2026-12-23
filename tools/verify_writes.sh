@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Write sixty-nine tables with this library — ten appended to, twenty-two
+# Write seventy tables with this library — ten appended to, twenty-two
 # deleted from or overwritten, sixteen updated or merged into, four with
 # structs, lists and maps in them,
 # five whose snapshots it expired (and whose old metadata files it deleted),
@@ -14,7 +14,8 @@
 # let PyIceberg make a tag and branches on a refs table, which the CLI built
 # here must list and read as PyIceberg does. Three v3 tables with variant
 # columns go to DuckDB alone (PyIceberg 0.11.1 has no variant type), and a
-# variant table DuckDB writes is read back here: tools/verify_variant.py.
+# variant table DuckDB writes is read back here: tools/verify_variant.py. One
+# table has bloom filters, which DuckDB probes: tools/verify_bloom.py.
 #
 # The venv is the same one `pixi run bench` builds; `uv` creates it if it is
 # not there. Nothing is checked in: the tables live under build/.
@@ -52,6 +53,9 @@ echo "== verifying with PyIceberg and DuckDB"
 echo "== variant: ours read by DuckDB, DuckDB's read here"
 "$VENV/bin/python" tools/verify_variant.py "$WAREHOUSE" \
     --mojo-cli build/iceberg-mojo
+
+echo "== bloom filters: ours probed by DuckDB"
+"$VENV/bin/python" tools/verify_bloom.py "$WAREHOUSE/bloom/all_v2"
 
 echo "== reading the PyIceberg-appended tables back with iceberg-mojo"
 count_rows() {

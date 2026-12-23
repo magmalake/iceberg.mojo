@@ -10,6 +10,39 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+### Added
+
+- `=` and `in` rule out row groups by their Parquet bloom filters, and by their
+  dictionaries when every data page is certainly dictionary-encoded, where
+  min/max statistics cannot. Filters are fetched before the column chunks, and
+  only where they can save more than they cost. `ScanOptions.probe = False`
+  turns it off.
+- Writes bloom filters for the columns named by
+  `write.parquet.bloom-filter-enabled.column.<name>`, with
+  `write.parquet.bloom-filter-fpp.column.<name>`,
+  `write.parquet.bloom-filter-ndv.column.<name>` and
+  `write.parquet.bloom-filter-max-bytes` (`WriteOptions.bloom_filters`). Unset,
+  data files are byte for byte what they were. Not for decimals of precision
+  up to 36, whose filters Iceberg Java would misread.
+- `pixi run bench-bloom`.
+
+### Changed
+
+- Row groups that statistics rule out are no longer fetched. They were fetched
+  and then not decoded.
+- `in` is now checked against row-group min/max, and so are `=` and `in` under
+  an `or`.
+- `IOCounts.bytes_read` counts ranged batches (`read_ranges`,
+  `read_ranges_many`) too.
+- Needs parquet-mojo with `ParquetReader.bloom_filter` and
+  `WriterOptions.bloom_filters`.
+
+### Fixed
+
+- A filter on a time or timestamp column dropped matching rows from files that
+  store another unit, such as milliseconds under a microsecond column: their
+  statistics were compared unscaled.
+
 ## [0.15.1] - 2026-12-21
 
 ### Changed

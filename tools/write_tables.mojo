@@ -44,6 +44,10 @@ branch, a dynamic partition overwrite on a branch its first write creates, a
 rename, a fast-forward, a dropped tag, then an expiry that a tag survives
 (see `write_ref_tables`).
 
+One table in the `bloom` namespace has **bloom filters** on every column that
+can have one, through the `write.parquet.bloom-filter-*` properties, for
+`tools/verify_bloom.py`.
+
 Everything here goes through the public API: `FilesystemCatalog.create_table`,
 `Table.new_append()`, `commit()`, `delete_where()`, `overwrite()`,
 `dynamic_partition_overwrite()`, `update()`, `merge()`.
@@ -248,6 +252,80 @@ def main() raises:
     write_evolved_tables(catalog, schema, warehouse)
     write_ref_tables(catalog, schema)
     write_variant_tables(catalog, warehouse)
+    write_bloom_table(catalog)
+
+
+comptime BLOOM_SCHEMA = String(
+    '{"schema-id":0,"type":"struct","fields":['
+    '{"id":1,"name":"l","required":true,"type":"long"},'
+    '{"id":2,"name":"i","required":false,"type":"int"},'
+    '{"id":3,"name":"f","required":false,"type":"float"},'
+    '{"id":4,"name":"d","required":false,"type":"double"},'
+    '{"id":5,"name":"s","required":false,"type":"string"},'
+    '{"id":6,"name":"b","required":false,"type":"binary"},'
+    '{"id":7,"name":"u","required":false,"type":"uuid"},'
+    '{"id":8,"name":"day","required":false,"type":"date"},'
+    '{"id":9,"name":"ts","required":false,"type":"timestamp"},'
+    '{"id":10,"name":"tz","required":false,"type":"timestamptz"},'
+    '{"id":11,"name":"d37","required":false,"type":"decimal(37,2)"},'
+    '{"id":12,"name":"d9","required":false,"type":"decimal(9,2)"},'
+    '{"id":13,"name":"ok","required":false,"type":"boolean"}]}'
+)
+
+
+def write_bloom_table(catalog: FilesystemCatalog) raises:
+    """`bloom.all_v2`: 3,000 rows in one file of three row groups, values in no
+    order. `d9` and `ok` are asked for and get no filter."""
+    var schema = Schema.parse(BLOOM_SCHEMA)
+    var props = Dict[String, String]()
+    props["write.parquet.row-group-size-rows"] = "1000"
+    for ref c in schema.columns():
+        props["write.parquet.bloom-filter-enabled.column." + c.name] = "true"
+    props["write.parquet.bloom-filter-fpp.column.l"] = "0.001"
+    props["write.parquet.bloom-filter-ndv.column.i"] = "5000"
+    var cols = List[ColumnBuilder]()
+    for ref c in schema.columns():
+        var col = ColumnBuilder.of(schema, c.id)
+        for i in range(3000):
+            var x = Int64(i + 1) * 2654435761 % 4294967296 - 2147483648
+            var raw = List[UInt8]()
+            for k in range(16):
+                raw.append(UInt8((x >> Int64(k % 4 * 8)) & 0xFF) ^ UInt8(k))
+            if c.id > 1 and i % 11 == 4:
+                col.add_null()
+            elif c.name == "f" or c.name == "d":
+                col.add_float(Float64(Float32(x)) / 8)
+            elif c.name == "s":
+                col.add(Datum.string_(String("é" if i % 2 else "k", x)))
+            elif c.name == "b":
+                raw.shrink(4 + i % 9)
+                col.add(Datum.binary_(raw^))
+            elif c.name == "u":
+                col.add(Datum.uuid_(raw^))
+            elif c.name == "day":
+                col.add_int(x % 20000)
+            elif c.name == "ts" or c.name == "tz":
+                col.add_int(x * 100_003)
+            elif c.name == "d37":
+                col.add(Datum.decimal_int(x * 1_000_003, 37, 2))
+            elif c.name == "d9":
+                col.add(Datum.decimal_int(x % 999_999_999, 9, 2))
+            elif c.name == "ok":
+                col.add_bool(i % 2 == 0)
+            else:
+                col.add_int(x)
+        cols.append(col^)
+    var table = catalog.create_table(
+        String("bloom"),
+        String("all_v2"),
+        schema,
+        PartitionSpec.unpartitioned(),
+        props^,
+        2,
+    )
+    var tx = table.new_append()
+    tx.add(batch_of(cols))
+    print("wrote bloom.all_v2", String(tx.commit()) + " rows")
 
 
 def seeded(

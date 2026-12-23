@@ -519,6 +519,14 @@ comparison rather than a float-formatting argument:
 
 Rows are sorted, so ordering never matters.
 
+## `bloom/`
+
+Two Parquet files with bloom filters, no table around them: the same 6,144
+rows written by pyarrow 25.0.1 and by DuckDB 2.0.1 under field ids 1 to 9.
+`tools/gen_bloom_fixtures.py` writes them; `tests/prune_test.mojo` reads each
+as the data file of a table it makes. No oracle: the test compares a pruned
+read with an unpruned one.
+
 ## Size
 
 `du -sh tests/fixtures` → **1.9 MB** (budget: ~5 MB), of which 212 KB is

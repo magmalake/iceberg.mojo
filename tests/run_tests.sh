@@ -45,6 +45,7 @@ mkdir -p build
 echo "== building tests"
 mojo build tests/iceberg_test.mojo $ICEBERG_INCLUDES -o build/iceberg-test || exit 1
 mojo build tests/theta_test.mojo $ICEBERG_INCLUDES -o build/theta-test || exit 1
+mojo build tests/prune_test.mojo $ICEBERG_INCLUDES -o build/prune-test || exit 1
 mojo build tests/glue_test.mojo $ICEBERG_INCLUDES -o build/glue-test || exit 1
 
 # ── PostgreSQL ─────────────────────────────────────────────────────────────
@@ -174,6 +175,8 @@ status=$?
 echo "== running the scan memory check"
 ./build/iceberg-test --scan-memory "$WORK/scan-memory" || status=1
 rm -rf "$WORK/scan-memory"
+echo "== running bloom filter and dictionary pruning tests"
+./build/prune-test || status=1
 echo "== running theta sketch and table statistics tests"
 ./build/theta-test || status=1
 echo "== running SigV4 and Glue catalog tests"
