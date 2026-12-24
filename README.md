@@ -1177,8 +1177,8 @@ a table is a Glue table with `table_type = ICEBERG` (any case) and
 `metadata_location` in its parameters, `previous_metadata_location` naming the
 version before, the table properties copied in, and a `StorageDescriptor` with
 the location and the columns (`iceberg.field.id`, `iceberg.field.optional`,
-`iceberg.field.current`). A Glue table that is not Iceberg is refused on load
-and left out of `list_tables`. A commit writes the new metadata file, then
+`iceberg.field.current`). A Glue table that is not Iceberg is refused on load,
+rename and drop, and left out of `list_tables`. A commit writes the new metadata file, then
 `UpdateTable` with the `VersionId` it was planned against (and `SkipArchive`,
 `glue.skip-archive`, default true); a `ConcurrentModificationException` deletes
 that file, reloads and retries, and a 5xx or transport failure after sending

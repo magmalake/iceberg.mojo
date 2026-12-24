@@ -731,10 +731,10 @@ struct GlueCatalog(Movable):
             raise Error("iceberg: Glue GetTable answered without a Table")
         return GlueTable.from_json(doc, t)
 
-    def _table_of(
+    def _require_iceberg(
         self, glue: GlueTable, namespace: String, name: String
-    ) raises -> Table:
-        """Refuse what is not an Iceberg table; read what is."""
+    ) raises:
+        """Refuse what is not an Iceberg table."""
         if TABLE_TYPE not in glue.parameters:
             raise Error(
                 "iceberg: Glue table "
@@ -753,6 +753,12 @@ struct GlueCatalog(Movable):
                 + glue.parameters.get(TABLE_TYPE, "")
                 + ")"
             )
+
+    def _table_of(
+        self, glue: GlueTable, namespace: String, name: String
+    ) raises -> Table:
+        """Refuse what is not an Iceberg table; read what is."""
+        self._require_iceberg(glue, namespace, name)
         var loc = glue.metadata_location()
         if loc == "":
             raise Error(
@@ -862,9 +868,14 @@ struct GlueCatalog(Movable):
         return Table(m^, path^, self.io.copy(), namespace + "." + name)
 
     def drop_table(mut self, namespace: String, name: String) raises:
-        """Delete the Glue table. As in PyIceberg, the data and metadata files
-        stay where they are."""
-        _check_namespace(namespace)
+        """Delete the Glue table, if it is an Iceberg one. As in PyIceberg, the
+        data and metadata files stay where they are; they need not be readable.
+
+        `DeleteTable` takes no condition, so the table is looked at first
+        (`GetTable`)."""
+        self._require_iceberg(
+            self.get_glue_table(namespace, name), namespace, name
+        )
         var resp = self.send(
             "DeleteTable",
             '{"DatabaseName":'
