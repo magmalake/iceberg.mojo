@@ -10,6 +10,10 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+### Changed
+
+- Builds without compiler warnings: two doc strings and an unused initial value.
+
 ## [0.17.0] - 2026-12-24
 
 ### Added
