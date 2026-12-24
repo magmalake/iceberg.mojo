@@ -7,8 +7,7 @@ Requests are counted at the server: MinIO reports each one it serves to
 these tests skip.
 """
 
-from std.os import getenv, listdir, makedirs, stat
-from std.os.path import exists as path_exists
+from std.os import getenv, listdir, stat
 from std.pathlib import Path
 from std.testing import TestSuite, assert_equal, assert_true
 from std.time import sleep
