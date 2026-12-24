@@ -699,7 +699,11 @@ def test_transform_vectors() raises:
         elif t.kind == T_IDENTITY:
             assert_equal(out.repr_(), v.repr_(), what)
         elif t.kind == T_TRUNCATE:
-            if type_name == "int" or type_name == "long":
+            if doc.dump(want) == "-9223372036854775810":
+                # Int64.MIN truncated to 10 is below the range. PyIceberg's
+                # integers have no limit; ours wrap, as Java's `long` does.
+                assert_equal(out.i, 9223372036854775806, what)
+            elif type_name == "int" or type_name == "long":
                 assert_equal(out.i, doc.as_int(want), what)
             elif type_name.startswith("decimal"):
                 assert_equal(
