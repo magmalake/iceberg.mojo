@@ -1032,6 +1032,36 @@ var batch = table.scan().to_table().take_batch()
 variant_json(batch, 1, 0)        # {"at":[3,4],"kind":"click"}
 ```
 
+### Views
+
+`iceberg.view` reads, checks and writes **view metadata files** (view spec,
+format version 1): the view's schemas, its versions with their SQL per dialect,
+the version log and the properties. It covers what iceberg-cpp 0.5.0 does.
+
+```mojo
+from iceberg.io import FileIO
+from iceberg.view import (
+    new_view_metadata_location, read_view_metadata, write_view_metadata
+)
+
+var io = FileIO.local()
+var view = read_view_metadata(io, "/wh/db/v/metadata/00001-….gz.metadata.json")
+for r in view.current_version().representations:
+    if case .some(q) = r.sql():
+        print(q.dialect, q.sql)
+
+view.properties.configs["comment"] = "orders by region"
+var at = new_view_metadata_location(view, 2)    # 00002-<uuid>.gz.metadata.json
+write_view_metadata(io, view, at)
+```
+
+**No catalog has view operations**: creating, loading, listing, replacing,
+renaming or dropping a view through a catalog is not implemented, and neither
+is building a new version of a view or trimming its history. A representation
+of a type other than `sql` can be read, by its type only, and metadata with one
+cannot be written back. The files were exchanged with PyIceberg 0.12.0 in both
+directions by hand; one that it wrote is a test fixture.
+
 ### Everything under it
 
 - **Types and schemas** — every primitive including the v3 additions
@@ -1285,6 +1315,7 @@ one from the conda `postgresql` package; no Docker).
 | A default that is itself a struct, list or map | A primitive default resolves at any depth, on read and on write, which is the case schema evolution produces. `UpdateSchema` refuses to set a nested default, and a nested default in metadata someone else wrote falls back to null — which is what the spec tells a reader that does not understand a default to do anyway. |
 | Non-Parquet data files | ORC and Avro data files are rejected by name. Parquet is what every writer in reach produces. |
 | Brotli-compressed Parquet | No Brotli in Mojo. Everything else — uncompressed, Snappy, GZIP, ZSTD, LZ4 — works. |
+| Views in a catalog | View metadata files are read and written (`iceberg.view`); no catalog creates, loads, lists, replaces, renames or drops a view. |
 | Encryption | Neither Parquet modular encryption nor Iceberg's `encryption-keys` are applied. |
 | A *safe* filesystem commit over an object store | There is no atomic create-if-absent on S3, so two writers can both believe they won. The spec says the same; use a REST catalog. |
 | `remote-signing` delegation | `vended-credentials` is implemented; remote signing is not. |
@@ -1855,6 +1886,7 @@ reads them, so CI still checks that we read Spark's files.
 | `iceberg.maintain` | `expire_snapshots`, `expire_with_policy`, `ExpirePolicy`, `plan_expiry`, `delete_expired_files`, `ExpireResult` |
 | `iceberg.orphans` | `remove_orphan_files`, `plan_orphan_files`, `delete_orphan_files`, `OrphanOptions`, `OrphanResult`, `referenced_locations`, `list_with_times` |
 | `iceberg.metadata_log` | `trim_metadata_log`, `write.metadata.previous-versions-max`, `write.metadata.delete-after-commit.enabled` |
+| `iceberg.view` | `ViewMetadata`, `ViewVersion`, `ViewRepresentation`, `ViewHistoryEntry`, `ViewProperties`, `read_view_metadata`, `write_view_metadata`, `new_view_metadata_location` |
 | `iceberg.scan` | `TableScan`, `FileScanTask`, `BatchReader` — `plan_files`, `plan_files_with`, `to_table`, `to_batches`, `to_batch_reader`, `count` |
 | `iceberg.inspect` | `metadata_table` — `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests`, `files` as Arrow batches; `batch_json` |
 | `iceberg.io` | `FileIO` over local, S3, GCS, Azure and HTTP |

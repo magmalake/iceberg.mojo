@@ -280,3 +280,15 @@ from iceberg.update_spec import (
 )
 from iceberg.values import Datum, compare
 from iceberg.variant import check_variant_rules, variant_at, variant_json
+from iceberg.view import (
+    SqlViewRepresentation,
+    UnknownViewRepresentation,
+    ViewHistoryEntry,
+    ViewMetadata,
+    ViewProperties,
+    ViewRepresentation,
+    ViewVersion,
+    new_view_metadata_location,
+    read_view_metadata,
+    write_view_metadata,
+)

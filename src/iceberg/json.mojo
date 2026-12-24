@@ -52,6 +52,7 @@ struct JsonNode(Copyable, Movable):
     var i: Int64
     var f: Float64
     var s: String
+    """The text of a string, or of an integer that does not fit `i`."""
     var keys: List[String]
     """Object member names, parallel to `children`. Empty for arrays."""
     var children: List[Int]
@@ -363,6 +364,16 @@ def parse_int64(s: String) raises -> Int64:
     return Int64(mag)
 
 
+def fits_int64(s: String) -> Bool:
+    """Whether a decimal integer is in range: `parse_int64` wraps if not."""
+    var digits = String(s.lstrip("+-").lstrip("0"))
+    var limit = "9223372036854775808" if s.startswith(
+        "-"
+    ) else "9223372036854775807"
+    var n = digits.byte_length()
+    return n < 19 or (n == 19 and digits <= limit)
+
+
 # ── the parser ──────────────────────────────────────────────────────────────
 struct _Parser(Copyable, Movable):
     var b: List[UInt8]
@@ -586,7 +597,10 @@ struct _Parser(Copyable, Movable):
         )
         if is_float:
             return self.doc.add(JsonNode.float_(Float64(text)))
-        return self.doc.add(JsonNode.int_(parse_int64(text)))
+        var node = JsonNode.int_(parse_int64(text))
+        if not fits_int64(text):
+            node.s = text^
+        return self.doc.add(node^)
 
 
 def encode_utf8(cp: Int, mut out: List[UInt8]):
