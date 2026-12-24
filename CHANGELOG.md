@@ -10,6 +10,14 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+### Added
+
+- `iceberg.view`: view metadata, as in iceberg-cpp 0.5.0. `ViewMetadata`,
+  `ViewVersion`, `ViewRepresentation`, `ViewHistoryEntry` and `ViewProperties`,
+  with JSON both ways and `validate`; `read_view_metadata` and
+  `write_view_metadata` for the files, gzipped by default. No catalog has view
+  operations.
+
 ## [0.16.0] - 2026-12-23
 
 ### Added
