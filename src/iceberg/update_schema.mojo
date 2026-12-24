@@ -1118,14 +1118,13 @@ def _apply_move(mut s: Schema, op: _SchemaOp) raises:
         raise Error(
             "iceberg: cannot move '"
             + op.path
-            + "': a list element or a map key or value has no place to move"
-            " to"
+            + "': a list element or a map key or value has no place to move to"
         )
     var owner = _owner_struct(s, k)
     var id = s.flat[k].id
     var other_id = -1
     if op.kind != _MOVE_FIRST:
-        var where = String("before") if op.kind == _MOVE_BEFORE else String(
+        var side = String("before") if op.kind == _MOVE_BEFORE else String(
             "after"
         )
         var j = _exact_index(s, op.name)
@@ -1134,7 +1133,7 @@ def _apply_move(mut s: Schema, op: _SchemaOp) raises:
                 "iceberg: cannot move '"
                 + op.path
                 + "' "
-                + where
+                + side
                 + " missing column '"
                 + op.name
                 + "'"
@@ -1142,7 +1141,7 @@ def _apply_move(mut s: Schema, op: _SchemaOp) raises:
         other_id = s.flat[j].id
         if other_id == id:
             raise Error(
-                "iceberg: cannot move '" + op.path + "' " + where + " itself"
+                "iceberg: cannot move '" + op.path + "' " + side + " itself"
             )
         if s.flat[j].child_pos < 0 or _owner_struct(s, j) != owner:
             raise Error(
@@ -1188,9 +1187,7 @@ def _check_still_sourced(
             _check_source(before, after, f.source_id, "sort order")
 
 
-def _check_source(
-    before: Schema, after: Schema, id: Int, what: String
-) raises:
+def _check_source(before: Schema, after: Schema, id: Int, what: String) raises:
     if before.has_field(id) and not after.has_field(id):
         raise Error(
             "iceberg: cannot delete '"

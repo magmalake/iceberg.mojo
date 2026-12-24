@@ -21,7 +21,8 @@ Numbers are the one place correctness really bites. Snapshot ids, sequence
 numbers and `last-updated-ms` are signed 64-bit and must survive a parse →
 serialize round trip *exactly*, so integers are accumulated into `Int64` digit
 by digit and are never routed through `Float64`. A number is only treated as a
-floating-point value when it actually carries a `.`, an `e` or an `E`.
+floating-point value when it actually carries a `.`, an `e` or an `E`. An
+integer outside 64 bits keeps its text, and reading it as an integer raises.
 """
 
 from std.collections import Dict
@@ -136,8 +137,15 @@ struct Json(Copyable, Movable):
     def as_int(self, i: Int) raises -> Int64:
         ref n = self.nodes[i]
         if n.kind == JSON_INT:
+            if n.s != "":
+                raise _out_of_range(n.s)
             return n.i
         if n.kind == JSON_FLOAT:
+            # 2^63, the first double past the range; -2^63 is in it.
+            if not (
+                n.f >= -9223372036854775808.0 and n.f < 9223372036854775808.0
+            ):
+                raise _out_of_range(String(n.f))
             return Int64(n.f)
         if n.kind == JSON_STRING:
             return parse_int64(n.s)
@@ -148,7 +156,7 @@ struct Json(Copyable, Movable):
         if n.kind == JSON_FLOAT:
             return n.f
         if n.kind == JSON_INT:
-            return Float64(n.i)
+            return Float64(n.i) if n.s == "" else Float64(n.s)
         if n.kind == JSON_STRING:
             # Iceberg writes non-finite doubles as "NaN"/"Infinity" strings.
             if n.s == "NaN":
@@ -256,7 +264,10 @@ struct Json(Copyable, Movable):
         elif k == JSON_BOOL:
             out += "true" if self.nodes[i].b else "false"
         elif k == JSON_INT:
-            out += String(self.nodes[i].i)
+            if self.nodes[i].s != "":
+                out += self.nodes[i].s
+            else:
+                out += String(self.nodes[i].i)
         elif k == JSON_FLOAT:
             out += format_double(self.nodes[i].f)
         elif k == JSON_STRING:
@@ -336,8 +347,13 @@ def format_double(v: Float64) -> String:
 
 
 # ── number parsing ──────────────────────────────────────────────────────────
+def _out_of_range(digits: String) -> Error:
+    return Error("json: integer " + digits + " does not fit 64 bits")
+
+
 def parse_int64(s: String) raises -> Int64:
-    """Exact decimal → Int64, including `-9223372036854775808`."""
+    """Exact decimal → Int64, including `-9223372036854775808`. Raises when it
+    does not fit."""
     var b = s.as_bytes()
     var n = len(b)
     var p = 0
@@ -359,13 +375,15 @@ def parse_int64(s: String) raises -> Int64:
             raise Error("json: bad integer '" + s + "'")
         mag = mag * 10 + UInt64(c - _o("0"))
         p += 1
+    if not fits_int64(s):
+        raise _out_of_range(s)
     if neg:
         return Int64(0) - Int64(mag)
     return Int64(mag)
 
 
 def fits_int64(s: String) -> Bool:
-    """Whether a decimal integer is in range: `parse_int64` wraps if not."""
+    """Whether a decimal integer is in range."""
     var digits = String(s.lstrip("+-").lstrip("0"))
     var limit = "9223372036854775808" if s.startswith(
         "-"
@@ -597,9 +615,11 @@ struct _Parser(Copyable, Movable):
         )
         if is_float:
             return self.doc.add(JsonNode.float_(Float64(text)))
-        var node = JsonNode.int_(parse_int64(text))
-        if not fits_int64(text):
-            node.s = text^
+        if fits_int64(text):
+            return self.doc.add(JsonNode.int_(parse_int64(text)))
+        # Kept as text: `dump` writes it back exactly, `as_int` refuses it.
+        var node = JsonNode.int_(0)
+        node.s = text^
         return self.doc.add(node^)
 
 

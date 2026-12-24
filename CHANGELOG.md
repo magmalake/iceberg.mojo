@@ -41,6 +41,15 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
   `drop_namespace` refuses a namespace that still holds one.
 - `GlueCatalog.drop_table` refuses a Glue table that is not Iceberg; it used to
   delete it. It now calls `GetTable` first.
+- `SqlCatalog.drop_namespace` refuses a namespace that has child namespaces, as
+  Java's `JdbcCatalog` and PyIceberg do. It used to delete the namespace's
+  properties and report success, though the namespace still existed.
+- Reading gzipped table metadata checks the CRC-32 and length, so a corrupted
+  file raises instead of being parsed.
+- An integer that does not fit 64 bits raises. It used to wrap to another
+  number, in table metadata and in filter literals: `["=","id",
+  18446744073709551617]` matched `id` 1. Where the text is copied, as in column
+  defaults and properties, its digits are now kept.
 
 ## [0.16.0] - 2026-12-23
 
