@@ -20,6 +20,7 @@ from std.testing import (
     assert_raises,
 )
 
+from deflate import gzip
 from iceberg.json import parse_json, Json, substr
 from iceberg.schema import Schema
 from iceberg.metadata import TableMetadata, SnapshotRef
@@ -34,8 +35,8 @@ from iceberg.catalog.filesystem import (
     metadata_files_of_version,
     rivals_of_version,
     find_latest_metadata,
+    read_metadata_file,
     read_version_hint,
-    gunzip,
 )
 from iceberg.catalog.version_lock import take_version_lock, version_lock_name
 from iceberg.catalog.rest import (
@@ -2615,23 +2616,26 @@ def _write_file(path: String, content: String) raises:
         f.write(content)
 
 
-def test_gunzip() raises:
-    """A gzip member produced by python's gzip module, decoded in-process."""
-    # "iceberg" gzipped: 1f8b header, deflate payload, crc32 + isize trailer.
-    var gz = hex_bytes("1f8b08000000000002ffcb4c4e4d4a2d4a07004d8a1c4d07000000")
-    var out = gunzip(gz)
-    assert_equal(String(StringSpan(unsafe_from_utf8=Span(out))), "iceberg")
-    with assert_raises():
-        _ = gunzip(hex_bytes("00010203"))
-    # A wrong CRC-32, then a wrong length.
-    with assert_raises():
-        _ = gunzip(
-            hex_bytes("1f8b08000000000002ffcb4c4e4d4a2d4a07004e8a1c4d07000000")
-        )
-    with assert_raises():
-        _ = gunzip(
-            hex_bytes("1f8b08000000000002ffcb4c4e4d4a2d4a07004d8a1c4d08000000")
-        )
+def test_gzipped_metadata_is_verified() raises:
+    """`read_metadata_file` reads a gzipped file, and refuses one whose CRC-32
+    or length is wrong."""
+    var idx = parse_json(read_file(FIXTURES + "/index.json"))
+    var text = read_file(current_metadata_path(idx, "evolved"))
+    var good = gzip(text.as_bytes())
+    var n = len(good)
+    var path = String("build/gzipped/v1.gz.metadata.json")
+    var io = FileIO.local()
+    io.write_all(path, good)
+    assert_equal(
+        read_metadata_file(io, path).to_json(),
+        TableMetadata.parse(text).to_json(),
+    )
+    for at in [n - 8, n - 4]:  # the CRC-32, then the length
+        var bad = good.copy()
+        bad[at] ^= 1
+        io.write_all(path, bad)
+        with assert_raises(contains="cannot decompress"):
+            _ = read_metadata_file(io, path)
 
 
 def test_rest_url_and_header_shaping() raises:
