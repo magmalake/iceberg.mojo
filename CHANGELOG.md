@@ -12,6 +12,11 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ### Added
 
+- `iceberg.view`: view metadata, as in iceberg-cpp 0.5.0. `ViewMetadata`,
+  `ViewVersion`, `ViewRepresentation`, `ViewHistoryEntry` and `ViewProperties`,
+  with JSON both ways and `validate`; `read_view_metadata` and
+  `write_view_metadata` for the files, gzipped by default. No catalog has view
+  operations.
 - OAuth2 login for `RestCatalog`: `config.with_credential("id:secret")`, or
   Iceberg Java's properties (`credential`, `scope`, `oauth2-server-uri`,
   `audience`, `resource`, `token-refresh-enabled`, `token-exchange-enabled`,
