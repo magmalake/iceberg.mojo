@@ -11,9 +11,9 @@ for r in view.current_version().representations:
         print(q.dialect, q.sql)
 ```
 
-This is what iceberg-cpp 0.5.0 has for views, rule for rule, and like it no
-more: no catalog here creates, loads, lists or replaces a view, and nothing
-builds a new version or trims the history. The properties that govern those
+This covers what iceberg-cpp 0.5.0 has for views and, like it, stops there: no
+catalog here creates, loads, lists or replaces a view, and nothing builds a new
+version or trims the history. The properties that govern those
 (`version.history.num-entries`, `replace.drop-dialect.allowed`) are only read.
 
 Reading is strict about shape (a missing or mistyped field, an integer that
