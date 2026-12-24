@@ -10,6 +10,8 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-24
+
 ### Added
 
 - `iceberg.view`: view metadata, as in iceberg-cpp 0.5.0. `ViewMetadata`,
