@@ -44,20 +44,20 @@ mkdir -p build
 
 echo "== building tests"
 mojo build tests/iceberg_test.mojo $ICEBERG_INCLUDES -o build/iceberg-test || exit 1
-# Theta, pruning and views share a binary, so that the library is compiled
-# once for all three. Its main names each test: `__functions_in_module()` of an
-# imported file can come back incomplete, and a test that is not listed would
-# go unnoticed.
+# Theta, pruning, the block cache and views share a binary, so that the library
+# is compiled once for all four. Its main names each test:
+# `__functions_in_module()` of an imported file can come back incomplete, and a
+# test that is not listed would go unnoticed.
 {
     echo 'from std.testing import TestSuite'
-    for m in theta prune view; do
+    for m in theta prune block_cache view; do
         for t in $(sed -n 's/^def \(test_[a-z0-9_]*\)().*/\1/p' "tests/${m}_test.mojo"); do
             echo "from ${m}_test import $t as ${m}__$t"
         done
     done
     echo 'def main() raises:'
     echo '    var suite = TestSuite()'
-    for m in theta prune view; do
+    for m in theta prune block_cache view; do
         for t in $(sed -n 's/^def \(test_[a-z0-9_]*\)().*/\1/p' "tests/${m}_test.mojo"); do
             echo "    suite.test[${m}__$t]()"
         done
@@ -100,6 +100,17 @@ if [ -n "$MINIO" ]; then
     # it somewhere with room (a RAM disk, say). CI runners have plenty.
     MINIO_DATA="${ICEBERG_TEST_MINIO_DATA:-$WORK/minio-data}"
     mkdir -p "$MINIO_DATA"
+    # MinIO reports every request it serves to this webhook, which is how the
+    # block cache tests count GETs at the server.
+    export ICEBERG_TEST_S3_AUDIT="$WORK/s3-audit.log"
+    python tests/s3_audit.py "$ICEBERG_TEST_S3_AUDIT" > "$WORK/s3-audit.url" &
+    PIDS+=($!)
+    for _ in $(seq 1 100); do
+        [ -s "$WORK/s3-audit.url" ] && break
+        sleep 0.1
+    done
+    MINIO_AUDIT_WEBHOOK_ENABLE_tests=on \
+    MINIO_AUDIT_WEBHOOK_ENDPOINT_tests="$(cat "$WORK/s3-audit.url")" \
     MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin \
         "$MINIO" server "$MINIO_DATA" --address ":$S3_PORT" \
         > "$WORK/minio.log" 2>&1 &
@@ -194,8 +205,8 @@ status=$?
 echo "== running the scan memory check"
 ./build/iceberg-test --scan-memory "$WORK/scan-memory" || status=1
 rm -rf "$WORK/scan-memory"
-echo "== running theta sketch, table statistics, pruning and view tests"
-./build/small-tests || status=1
+echo "== running theta sketch, table statistics, pruning, block cache and view tests"
+ICEBERG_TEST_BLOCK_CACHE="$WORK/block-cache" ./build/small-tests || status=1
 echo "== running SigV4 and Glue catalog tests"
 ./build/glue-test || status=1
 exit $status
