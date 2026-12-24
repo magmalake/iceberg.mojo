@@ -68,7 +68,7 @@ sketch is that estimate truncated to an integer, as Java's `(long)` does.
 comptime DEFAULT_SEED: UInt64 = 9001
 """The DataSketches default update seed, the one Iceberg's sketches use."""
 comptime DEFAULT_LG_K = 12
-"""log2 of the nominal entries: k = 4096, both libraries' default."""
+"""The log2 of the nominal entries: k = 4096, both libraries' default."""
 comptime MAX_THETA: UInt64 = 0x7FFFFFFFFFFFFFFF
 """Theta at its maximum (2^63 - 1): the sketch is exact."""
 

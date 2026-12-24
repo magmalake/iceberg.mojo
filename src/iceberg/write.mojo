@@ -299,7 +299,7 @@ struct WriteOptions(Copyable, Defaultable, Movable):
             o.shred_variants = properties[PROP_SHRED_VARIANTS].lower() == "true"
         if PROP_VARIANT_INFERENCE_ROWS in properties:
             var raw = properties[PROP_VARIANT_INFERENCE_ROWS]
-            var n = 0
+            var n: Int
             try:
                 n = Int(raw)
             except:
@@ -933,7 +933,9 @@ def bloom_filter_leaves(
     schema: Schema, wanted: List[BloomFilterOptions]
 ) raises -> List[BloomFilterOptions]:
     """`wanted`, from Iceberg column names to the paths of the Parquet leaves
-    they are written as. Left out, without an error:
+    they are written as.
+
+    Left out, without an error:
 
     - a name that is not a column, or is a struct, a list, a map or a variant;
     - `boolean`, for which Parquet has no filter;
