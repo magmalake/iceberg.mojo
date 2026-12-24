@@ -359,6 +359,15 @@ struct SqlCatalog(Movable):
     def drop_namespace(mut self, namespace: String) raises:
         if not self.namespace_exists(namespace):
             raise Error("iceberg: namespace does not exist: " + namespace)
+        var children = self.list_namespaces(namespace)
+        if len(children) > 0:
+            raise Error(
+                "iceberg: namespace "
+                + namespace
+                + " is not empty: "
+                + String(len(children))
+                + " child namespaces exist"
+            )
         var tables = self.list_tables(namespace)
         if len(tables) > 0:
             raise Error(

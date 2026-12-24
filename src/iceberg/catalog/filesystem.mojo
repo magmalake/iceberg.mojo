@@ -10,15 +10,14 @@ catalog-backed writer produces, including the fixtures in this repo — the
 newest metadata file is found by listing the directory and taking the highest
 version prefix, which is the same rule the reference implementations use.
 
-Gzipped metadata (`*.gz.metadata.json`) is supported: gzip is a nine-byte
-header, a raw deflate stream and an eight-byte trailer, and the header and
-trailer are parsed here — `deflate.mojo` decodes the stream between them.
+Gzipped metadata (`*.gz.metadata.json`) is supported, through `deflate.mojo`,
+which checks each member's CRC-32 and length.
 """
 
 from std.collections import Dict
 from std.time import sleep
 
-from deflate import inflate
+from deflate import gunzip
 from parquet import RecordBatch
 
 from ..append import (
@@ -104,44 +103,17 @@ comptime METADATA_SUFFIX = String(".metadata.json")
 comptime GZ_METADATA_SUFFIX = String(".gz.metadata.json")
 
 
-def gunzip(data: List[UInt8]) raises -> List[UInt8]:
-    """Decompress a gzip member. Only the deflate method is defined by RFC 1952.
-    """
-    if len(data) < 18 or data[0] != 0x1F or data[1] != 0x8B:
-        raise Error("iceberg: not a gzip stream")
-    if data[2] != 8:
-        raise Error(
-            "iceberg: gzip compression method "
-            + String(Int(data[2]))
-            + " is not deflate"
-        )
-    var flg = data[3]
-    var p = 10
-    if (flg & 0x04) != 0:  # FEXTRA
-        var xlen = Int(data[p]) | (Int(data[p + 1]) << 8)
-        p += 2 + xlen
-    if (flg & 0x08) != 0:  # FNAME
-        while p < len(data) and data[p] != 0:
-            p += 1
-        p += 1
-    if (flg & 0x10) != 0:  # FCOMMENT
-        while p < len(data) and data[p] != 0:
-            p += 1
-        p += 1
-    if (flg & 0x02) != 0:  # FHCRC
-        p += 2
-    if p >= len(data) - 8:
-        raise Error("iceberg: truncated gzip stream")
-    return inflate(Span(data)[p : len(data) - 8])
-
-
 def read_metadata_file(io: FileIO, location: String) raises -> TableMetadata:
     """Read one metadata file, transparently un-gzipping a `*.gz.metadata.json`.
     """
     var text: String
     if location.endswith(".gz") or location.endswith(GZ_METADATA_SUFFIX):
         var raw = io.read_all(location)
-        var plain = gunzip(raw)
+        var plain: List[UInt8]
+        try:
+            plain = gunzip(Span(raw))
+        except e:
+            raise Error("iceberg: cannot decompress " + location + ": ", e)
         text = String(StringSpan(unsafe_from_utf8=Span(plain)))
     else:
         text = io.read_text(location)
@@ -431,14 +403,10 @@ def write_first_metadata(
         while True:
             if len(metadata_files_of_version(io, metadata_dir, 0)) > 0:
                 return String("")
-            if (
-                rivals_of_version(
-                    io, metadata_dir, 0, False, String(""), now_ms()
-                )
-                == 0
-                and not version_locked(
-                    io, metadata_dir, 0, now_ms(), CLAIM_STALE_MS
-                )
+            if rivals_of_version(
+                io, metadata_dir, 0, False, String(""), now_ms()
+            ) == 0 and not version_locked(
+                io, metadata_dir, 0, now_ms(), CLAIM_STALE_MS
             ):
                 break
             if now_ms() > deadline:

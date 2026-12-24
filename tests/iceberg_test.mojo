@@ -324,6 +324,45 @@ def test_json_scalars() raises:
     assert_equal(d.as_int(d.get(d.root, "b")), -9223372036854775808)
 
 
+def test_json_integers_past_64_bits() raises:
+    """They raise when read as an integer, and keep their digits otherwise."""
+    for text in [
+        String("9223372036854775808"),
+        String("-9223372036854775809"),
+        String("18446744073709551617"),
+        String("123456789012345678901234567890"),
+        String("1e19"),
+    ]:
+        var d = parse_json('{"a":' + text + ',"b":"' + text + '"}')
+        with assert_raises():
+            _ = d.as_int(d.get(d.root, "a"))
+        with assert_raises():
+            _ = d.as_int(d.get(d.root, "b"))
+        assert_equal(d.as_float(d.get(d.root, "a")), Float64(text))
+        if text != "1e19":
+            assert_equal(d.dump(d.get(d.root, "a")), text)
+
+
+def test_filter_literal_past_64_bits() raises:
+    """It used to wrap: this one compared `id` with 1."""
+    var schema = Schema.parse(WRITE_SCHEMA)
+    with assert_raises(contains="does not fit 64 bits"):
+        _ = bind(parse_filter('["=","id",18446744073709551617]'), schema)
+
+
+def test_metadata_integer_past_64_bits() raises:
+    var idx = parse_json(read_file(FIXTURES + "/index.json"))
+    var text = read_file(current_metadata_path(idx, "evolved"))
+    _ = TableMetadata.parse(text)
+    with assert_raises(contains="does not fit 64 bits"):
+        _ = TableMetadata.parse(
+            text.replace(
+                '"last-updated-ms"',
+                '"last-updated-ms":18446744073709551617,"ignored"',
+            )
+        )
+
+
 def test_json_round_trip() raises:
     var texts = [
         String('{"a":1,"b":[1,2.5,true,null,"x"],"c":{"d":-0.5}}'),
@@ -2584,6 +2623,15 @@ def test_gunzip() raises:
     assert_equal(String(StringSpan(unsafe_from_utf8=Span(out))), "iceberg")
     with assert_raises():
         _ = gunzip(hex_bytes("00010203"))
+    # A wrong CRC-32, then a wrong length.
+    with assert_raises():
+        _ = gunzip(
+            hex_bytes("1f8b08000000000002ffcb4c4e4d4a2d4a07004e8a1c4d07000000")
+        )
+    with assert_raises():
+        _ = gunzip(
+            hex_bytes("1f8b08000000000002ffcb4c4e4d4a2d4a07004d8a1c4d08000000")
+        )
 
 
 def test_rest_url_and_header_shaping() raises:
@@ -3035,7 +3083,9 @@ def test_s3_pipelined_open() raises:
         String("evolved"),
     ]:
         var t = Table.load(_s3_warehouse() + "/" + name, s3_io())
-        var want = encoded_rows(t.scan().to_table(_open_options(8, True, False)))
+        var want = encoded_rows(
+            t.scan().to_table(_open_options(8, True, False))
+        )
         for group in [1, 8]:
             for overlap in [False, True]:
                 var got = encoded_rows(
@@ -4466,16 +4516,24 @@ def _sql_catalog_namespaces_and_properties_on(backend: String) raises:
     assert_equal(len(removed_summary.missing), 1)
     assert_false("team" in cat.load_namespace_properties("db.sub"))
 
-    # `drop_namespace` only refuses a namespace with *direct* tables — the
-    # same "not empty" check PyIceberg's `SqlCatalog` makes, which does not
-    # look at child namespaces at all. A table living directly in "db"
-    # exercises that; "db.sub" having no table of its own does not block it.
+    # A namespace with a table or a child namespace is not empty, as in Java's
+    # `JdbcCatalog` and PyIceberg's `SqlCatalog`. "db_other" is no child of
+    # "db", and a refused drop leaves the namespace's own rows alone.
+    with assert_raises(contains="1 child namespaces exist"):
+        cat.drop_namespace("db")
+    assert_true("exists" in cat.load_namespace_properties("db"))
     var schema = Schema.parse(WRITE_SCHEMA)
-    _ = cat.create_table("db", "t", schema)
-    with assert_raises():
-        cat.drop_namespace("db")  # "db" itself has a direct table
-    cat.drop_table("db", "t")
+    _ = cat.create_table("db.sub", "t", schema)
+    with assert_raises(contains="1 child namespaces exist"):
+        cat.drop_namespace("db")
+    with assert_raises(contains="1 tables exist"):
+        cat.drop_namespace("db.sub")
+    cat.drop_table("db.sub", "t")
     cat.drop_namespace("db.sub")
+    _ = cat.create_table("db", "t", schema)
+    with assert_raises(contains="1 tables exist"):
+        cat.drop_namespace("db")
+    cat.drop_table("db", "t")
     cat.drop_namespace("db")
     assert_false(cat.namespace_exists("db"))
 
