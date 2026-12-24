@@ -18,6 +18,15 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
   `write_view_metadata` for the files, gzipped by default. No catalog has view
   operations.
 
+### Fixed
+
+- `SqlCatalog` no longer treats views as tables. Java's `JdbcCatalog` and newer
+  PyIceberg keep views in `iceberg_tables` too, marked by an `iceberg_type`
+  column that was never read: `list_tables` listed them, `drop_table` and
+  `rename_table` changed their rows. Now no table operation sees them,
+  creating or renaming a table onto a view's name says a view has it, and
+  `drop_namespace` refuses a namespace that still holds one.
+
 ## [0.16.0] - 2026-12-23
 
 ### Added
