@@ -26,6 +26,12 @@ optimistic-concurrency guard.
         property_value
     )
 
+Java (its V1 schema) and newer PyIceberg can add a column to `iceberg_tables`,
+`iceberg_type`, and keep views in the same table: `'VIEW'` is a view, `'TABLE'`
+or NULL a table. This catalog has no view operations; it only makes sure that
+no table operation sees or changes a view's row (`_IS_TABLE`). It never adds
+the column.
+
 Namespaces are dot-joined strings (`'db.sub'`); a nested namespace is a prefix
 of a longer one, matched with a `LIKE ... ESCAPE '!'` pattern the same way
 PyIceberg escapes `%`, `_` and the escape character itself.
@@ -113,6 +119,28 @@ comptime _CREATE_NAMESPACE_PROPERTIES_SQL = String(
     "property_key VARCHAR(255) NOT NULL,"
     "property_value VARCHAR(1000) NOT NULL,"
     "PRIMARY KEY (catalog_name, namespace, property_key))"
+)
+
+# The row is a table, not a view: true when `iceberg_type` is NULL or 'TABLE',
+# and when the column does not exist. For the WHERE of any statement whose
+# target is `iceberg_tables`.
+#
+# Naming a column that may not be there is normally an error. Here it is not,
+# because a name SQL does not find in a subquery is looked up in the enclosing
+# one: `iceberg_type` is the row's own column if `iceberg_tables` has it, and
+# otherwise the NULL that `v0` supplies. So there is nothing to detect first
+# and nothing to remember, and a catalog that another program migrates while
+# this one is open is read correctly from the next statement on. (Asking once
+# at open would miss that; asking before each statement costs a round trip and
+# still leaves a gap.) The cost is one primary key lookup per matching row.
+comptime _IS_TABLE = String(
+    "NOT EXISTS (SELECT 1 FROM"
+    " (SELECT CAST(NULL AS VARCHAR(5)) AS iceberg_type) AS v0"
+    " WHERE EXISTS (SELECT 1 FROM iceberg_tables AS self"
+    " WHERE self.catalog_name=iceberg_tables.catalog_name"
+    " AND self.table_namespace=iceberg_tables.table_namespace"
+    " AND self.table_name=iceberg_tables.table_name"
+    " AND iceberg_type<>'TABLE'))"
 )
 
 
@@ -341,6 +369,20 @@ struct SqlCatalog(Movable):
                 + " tables exist"
             )
         var args: List[String] = [self.name, namespace]
+        var views = self.driver.query(
+            "SELECT table_name FROM iceberg_tables WHERE catalog_name=? AND"
+            " table_namespace=? AND NOT "
+            + _IS_TABLE,
+            args,
+        )
+        if len(views) > 0:
+            raise Error(
+                "iceberg: namespace "
+                + namespace
+                + " is not empty: "
+                + String(len(views))
+                + " views exist"
+            )
         _ = self.driver.execute(
             (
                 "DELETE FROM iceberg_namespace_properties WHERE catalog_name=?"
@@ -499,10 +541,9 @@ struct SqlCatalog(Movable):
     def load_table(self, namespace: String, name: String) raises -> Table:
         var args: List[String] = [self.name, namespace, name]
         var rows = self.driver.query(
-            (
-                "SELECT metadata_location FROM iceberg_tables WHERE"
-                " catalog_name=? AND table_namespace=? AND table_name=?"
-            ),
+            "SELECT metadata_location FROM iceberg_tables WHERE"
+            " catalog_name=? AND table_namespace=? AND table_name=? AND "
+            + _IS_TABLE,
             args,
         )
         if len(rows) == 0:
@@ -517,6 +558,26 @@ struct SqlCatalog(Movable):
         var m = read_metadata_file(self.io, loc)
         return Table(m^, loc, self.io.copy(), namespace + "." + name)
 
+    def _view_exists(self, namespace: String, name: String) raises -> Bool:
+        """Whether a view holds this name (see `_IS_TABLE`)."""
+        var args: List[String] = [self.name, namespace, name]
+        var rows = self.driver.query(
+            "SELECT 1 FROM iceberg_tables WHERE catalog_name=? AND"
+            " table_namespace=? AND table_name=? AND NOT "
+            + _IS_TABLE,
+            args,
+        )
+        return len(rows) > 0
+
+    def _name_taken(self, namespace: String, name: String) raises -> Error:
+        """The error for a name another row already holds."""
+        var what = "view with the same name" if self._view_exists(
+            namespace, name
+        ) else "table"
+        return Error(
+            "iceberg: " + what + " already exists: " + namespace + "." + name
+        )
+
     def table_exists(self, namespace: String, name: String) raises -> Bool:
         try:
             _ = self.load_table(namespace, name)
@@ -529,10 +590,9 @@ struct SqlCatalog(Movable):
             raise Error("iceberg: namespace does not exist: " + namespace)
         var args: List[String] = [self.name, namespace]
         var rows = self.driver.query(
-            (
-                "SELECT table_name FROM iceberg_tables WHERE catalog_name=? AND"
-                " table_namespace=?"
-            ),
+            "SELECT table_name FROM iceberg_tables WHERE catalog_name=? AND"
+            " table_namespace=? AND "
+            + _IS_TABLE,
             args,
         )
         var out = List[String]()
@@ -554,10 +614,10 @@ struct SqlCatalog(Movable):
         snapshot, and one row in `iceberg_tables`."""
         if not self.namespace_exists(namespace):
             raise Error("iceberg: namespace does not exist: " + namespace)
-        if self.table_exists(namespace, name):
-            raise Error(
-                "iceberg: table already exists: " + namespace + "." + name
-            )
+        if self.table_exists(namespace, name) or self._view_exists(
+            namespace, name
+        ):
+            raise self._name_taken(namespace, name)
         var loc = location if location != "" else self.table_location(
             namespace, name
         )
@@ -568,6 +628,9 @@ struct SqlCatalog(Movable):
         self.io.write_new(path, m.to_json().as_bytes())
         m.metadata_file_location = path
 
+        # `iceberg_type`, where it exists, is left NULL: Java's V1 statements
+        # and PyIceberg's all take NULL for a table, and naming the column
+        # would fail in a catalog that does not have it.
         var args: List[String] = [self.name, namespace, name, path]
         try:
             _ = self.driver.execute(
@@ -586,9 +649,7 @@ struct SqlCatalog(Movable):
             except:
                 pass
             if is_unique_violation(e):
-                raise Error(
-                    "iceberg: table already exists: " + namespace + "." + name
-                )
+                raise self._name_taken(namespace, name)
             raise e
 
         return Table(m^, path^, self.io.copy(), namespace + "." + name)
@@ -599,10 +660,9 @@ struct SqlCatalog(Movable):
         a higher layer if the files themselves need to go."""
         var args: List[String] = [self.name, namespace, name]
         var affected = self.driver.execute(
-            (
-                "DELETE FROM iceberg_tables WHERE catalog_name=? AND"
-                " table_namespace=? AND table_name=?"
-            ),
+            "DELETE FROM iceberg_tables WHERE catalog_name=? AND"
+            " table_namespace=? AND table_name=? AND "
+            + _IS_TABLE,
             args,
         )
         if affected < 1:
@@ -629,21 +689,15 @@ struct SqlCatalog(Movable):
         var affected: Int
         try:
             affected = self.driver.execute(
-                (
-                    "UPDATE iceberg_tables SET table_namespace=?, table_name=?"
-                    " WHERE catalog_name=? AND table_namespace=? AND"
-                    " table_name=?"
-                ),
+                "UPDATE iceberg_tables SET table_namespace=?, table_name=?"
+                " WHERE catalog_name=? AND table_namespace=? AND"
+                " table_name=? AND "
+                + _IS_TABLE,
                 args,
             )
         except e:
             if is_unique_violation(e):
-                raise Error(
-                    "iceberg: table already exists: "
-                    + to_namespace
-                    + "."
-                    + to_name
-                )
+                raise self._name_taken(to_namespace, to_name)
             raise e
         if affected < 1:
             raise Error(
@@ -677,12 +731,11 @@ struct SqlCatalog(Movable):
         ]
         return (
             self.driver.execute(
-                (
-                    "UPDATE iceberg_tables SET metadata_location=?,"
-                    " previous_metadata_location=? WHERE catalog_name=? AND"
-                    " table_namespace=? AND table_name=? AND"
-                    " metadata_location=?"
-                ),
+                "UPDATE iceberg_tables SET metadata_location=?,"
+                " previous_metadata_location=? WHERE catalog_name=? AND"
+                " table_namespace=? AND table_name=? AND"
+                " metadata_location=? AND "
+                + _IS_TABLE,
                 args,
             )
             >= 1
