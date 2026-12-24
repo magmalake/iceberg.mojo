@@ -58,7 +58,7 @@ from ..update_schema import (
     schema_update_body,
 )
 from ..update_spec import UpdateSpec, prepare_spec_update, spec_update_body
-from ..util import uuid4
+from ..util import url_encode, uuid4
 from ..write import WriteOptions, write_data_files
 from ..variant import check_variant_rules
 from .aws import AwsSigner
@@ -329,33 +329,6 @@ def encode_namespace(dotted: String) -> String:
         else:
             out.append(b[k])
     return String(StringSpan(unsafe_from_utf8=Span(out)))
-
-
-comptime _HEXUP = String("0123456789ABCDEF")
-
-
-def url_encode(s: String) -> String:
-    """Percent-encode everything outside the unreserved set."""
-    var out = String("")
-    var b = s.as_bytes()
-    for k in range(len(b)):
-        var c = b[k]
-        var unreserved = (
-            (c >= 48 and c <= 57)
-            or (c >= 65 and c <= 90)
-            or (c >= 97 and c <= 122)
-            or c == 45
-            or c == 46
-            or c == 95
-            or c == 126
-        )
-        if unreserved:
-            out += String(StringSpan(unsafe_from_utf8=Span(b)[k : k + 1]))
-        else:
-            out += "%"
-            out += String(_HEXUP[byte=Int(c >> 4)])
-            out += String(_HEXUP[byte=Int(c & 0xF)])
-    return out^
 
 
 # ── the socket ──────────────────────────────────────────────────────────────

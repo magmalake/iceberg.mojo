@@ -21,8 +21,7 @@ from objectstore.http import Header, HttpClient, Response
 from threads import Mutex
 
 from ..json import parse_json, substr
-from ..util import now_ms
-from .rest import url_encode
+from ..util import now_ms, url_encode
 
 
 comptime TOKEN_ENDPOINT = String("v1/oauth/tokens")

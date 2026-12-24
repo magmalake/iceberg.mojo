@@ -16,7 +16,6 @@ from objectstore.http import HttpClient
 from threads import parallel_for
 from iceberg.catalog.oauth2 import (
     ACCESS_TOKEN,
-    OAuth2Config,
     TokenResponse,
     jwt_expiry_ms,
 )
