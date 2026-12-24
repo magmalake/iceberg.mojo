@@ -24,6 +24,7 @@ from .filesystem import (
     read_version_hint,
 )
 from .glue import GlueCatalog, GlueTable
+from .oauth2 import OAuth2Config
 from .rest import (
     LoadTableResult,
     RestCatalogConfig,

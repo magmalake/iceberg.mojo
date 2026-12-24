@@ -10,6 +10,22 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+### Added
+
+- OAuth2 login for `RestCatalog`: `config.with_credential("id:secret")`, or
+  Iceberg Java's properties (`credential`, `scope`, `oauth2-server-uri`,
+  `audience`, `resource`, `token-refresh-enabled`, `token-exchange-enabled`,
+  `token-expires-in-ms`). The token is renewed before it expires, by exchange
+  or with the credentials. `rest.auth.oauth2.trust-server-uri = false` keeps
+  the server from choosing the token endpoint.
+- Commits through `RestCatalog` use the token a table's `config` carries,
+  exchanging it first when it is a typed one.
+
+### Changed
+
+- `RestCatalog.connect` takes `token` and the OAuth2 properties from the
+  server's config, not only `prefix`.
+
 ### Fixed
 
 - `SqlCatalog` no longer treats views as tables. Java's `JdbcCatalog` and newer
