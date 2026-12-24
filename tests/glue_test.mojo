@@ -538,6 +538,25 @@ def test_glue_refuses_non_iceberg_table() raises:
         _ = cat.load_table(ns, "hive")
     with assert_raises(contains="not an Iceberg table"):
         _ = cat.rename_table(ns, "hive", ns, "hive2")
+    with assert_raises(contains="not an Iceberg table"):
+        cat.drop_table(ns, "plain")
+    with assert_raises(contains="not an Iceberg table"):
+        cat.drop_table(ns, "hive")
+    assert_equal(cat.get_glue_table(ns, "plain").name, "plain")
+    assert_equal(cat.get_glue_table(ns, "hive").name, "hive")
+    # An Iceberg table that can't be loaded can still be dropped.
+    _ = cat.call(
+        "CreateTable",
+        '{"DatabaseName":"'
+        + ns
+        + '","TableInput":{"Name":"broken","TableType":"EXTERNAL_TABLE",'
+        + '"Parameters":{"table_type":"ICEBERG","metadata_location":'
+        + '"/no/such/00000-x.metadata.json"}}}',
+    )
+    assert_false(cat.table_exists(ns, "broken"))
+    cat.drop_table(ns, "broken")
+    with assert_raises(contains="does not exist"):
+        _ = cat.get_glue_table(ns, "broken")
     var created = cat.create_table(ns, "ice", Schema.parse(SCHEMA))
     # `table_type` is compared case-insensitively, as PyIceberg and Java do.
     _ = cat.call(

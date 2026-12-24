@@ -39,6 +39,8 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
   `rename_table` changed their rows. Now no table operation sees them,
   creating or renaming a table onto a view's name says a view has it, and
   `drop_namespace` refuses a namespace that still holds one.
+- `GlueCatalog.drop_table` refuses a Glue table that is not Iceberg; it used to
+  delete it. It now calls `GetTable` first.
 
 ## [0.16.0] - 2026-12-23
 
