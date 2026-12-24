@@ -46,8 +46,17 @@ answers 401, which is how the test proves the header is actually sent; the prese
 `X-Iceberg-Access-Delegation` is echoed back in the table `config` so the test
 can prove that one too.
 
+OAuth2: `POST /v1/oauth/tokens` (and `/v1/other/tokens`) grants tokens, by
+client credentials or by exchange, and the server enforces their expiry. The
+client id says how it behaves: `ttl-<seconds>-...` sets the lifetime,
+`jwt-<seconds>-...` puts it in the token and not in the response,
+`...-noexchange` refuses exchanges. `GET /test/oauth/<client id>` lists the
+grants asked for. A `wr` table named `child_token*` or `child_jwt*` only takes
+commits with the token its `loadTable` config offers, or one exchanged for it.
+
 Prints its base URL on stdout and then serves forever.
 """
+import base64
 import json
 import os
 import sys
@@ -56,7 +65,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import sigv4_verify
 
@@ -85,6 +94,79 @@ SEEN_5XX = set()
 # acted on replays that answer instead of acting again.
 IDEMPOTENT = {}
 LOCK = threading.Lock()
+
+OAUTH_SECRET = "s3cr:t/&+ é"
+TOKEN_TYPE = "urn:ietf:params:oauth:token-type:"
+# {token -> (client id, expiry, the one table it is for or None)}
+ISSUED = {}
+# {client id -> [the grants it asked for]}
+GRANTS = {}
+
+
+def _child_config(name):
+    """The per-table token this server offers in a table's `config`."""
+    if name.startswith("child_token"):
+        return {"token": "table-token-" + name}
+    if name.startswith("child_jwt"):
+        return {TOKEN_TYPE + "jwt": "subject-" + name}
+    return {}
+
+
+def _bearer_for(token):
+    """(valid now, the table it is for or None)"""
+    if token.startswith("table-token-"):
+        return True, token[len("table-token-"):]
+    if token == TOKEN:
+        return True, None
+    client, expiry, table = ISSUED.get(token, (None, 0, None))
+    return time.time() < expiry, table
+
+
+def _grant(path, form, auth):
+    """(status, body) of one token request."""
+    grant = form.get("grant_type", "")
+    entry = {"path": path, "grant": grant, "auth": auth.split(" ")[0]}
+    for k in ("scope", "audience", "resource", "subject_token_type",
+              "actor_token_type"):
+        entry[k] = form.get(k, "")
+    table = None
+    if grant == "client_credentials":
+        client = form.get("client_id", "")
+        GRANTS.setdefault(client, []).append(entry)
+        if form.get("client_secret") != OAUTH_SECRET:
+            return 401, {"error": "invalid_client",
+                         "error_description": "wrong secret"}
+    elif grant.endswith(":token-exchange"):
+        bearer = auth[len("Bearer "):]
+        client = ISSUED.get(bearer, ("static", 0, None))[0]
+        GRANTS.setdefault(client, []).append(entry)
+        subject = form.get("subject_token", "")
+        if subject.startswith("subject-"):
+            table = subject[len("subject-"):]
+            if form.get("actor_token") != bearer:
+                return 400, {"error": "invalid_request"}
+        elif subject != bearer:
+            return 400, {"error": "invalid_request"}
+        if not _bearer_for(bearer)[0] or client.endswith("-noexchange"):
+            return 400, {"error": "unsupported_grant_type"}
+    else:
+        return 400, {"error": "unsupported_grant_type"}
+    parts = client.split("-")
+    ttl = int(parts[1]) if len(parts) > 1 else 3600
+    expiry = time.time() + ttl
+    out = {"token_type": "bearer",
+           "issued_token_type": TOKEN_TYPE + "access_token"}
+    if parts[0] == "jwt":
+        def b64(b):
+            return base64.urlsafe_b64encode(b).decode().rstrip("=")
+        token = ".".join([b64(b"{}"), b64(json.dumps(
+            {"exp": int(expiry), "jti": uuid.uuid4().hex}).encode()), "sig"])
+    else:
+        token = "issued-" + uuid.uuid4().hex
+        out["expires_in"] = ttl
+    ISSUED[token] = (client, expiry, table)
+    out["access_token"] = token
+    return 200, out
 
 
 def _write_metadata(table, doc, version):
@@ -376,7 +458,8 @@ class Handler(BaseHTTPRequestHandler):
             self._raw = self.rfile.read(n) if n else b""
         return self._raw
 
-    def _authorized(self):
+    def _authorized(self, table=None):
+        """`table` is the one being committed to, if any."""
         auth = self.headers.get("Authorization", "")
         if auth.startswith(sigv4_verify.ALGORITHM):
             why = sigv4_verify.verify(
@@ -385,7 +468,11 @@ class Handler(BaseHTTPRequestHandler):
             if why is not None:
                 print("sigv4 rejected: " + why, file=sys.stderr, flush=True)
             return why is None
-        return auth == "Bearer " + TOKEN
+        if not auth.startswith("Bearer "):
+            return False
+        valid, only = _bearer_for(auth[len("Bearer "):])
+        wants = table if table and _child_config(table) else None
+        return valid and only == wants
 
     def _body(self):
         return json.loads(self._raw_body() or b"{}")
@@ -395,10 +482,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = unquote(urlparse(self.path).path)
+        # Read it whatever the answer: left unread, it would be taken for the
+        # next request on this connection.
+        self._raw_body()
+        if path in ("/v1/oauth/tokens", "/v1/other/tokens"):
+            form = {k: v[0] for k, v in parse_qs(
+                self._raw_body().decode(), keep_blank_values=True).items()}
+            with LOCK:
+                code, obj = _grant(
+                    path, form, self.headers.get("Authorization", ""))
+            return self._send(code, obj)
         base = "/v1/" + PREFIX
         if not path.startswith(base):
             return self._error(404, "NoSuchEndpointException", "bad prefix")
-        if not self._authorized():
+        if not self._authorized(
+                path.rsplit("/", 1)[1] if path.count("/") == 6 else None):
             return self._error(401, "NotAuthorizedException", "no bearer")
         parts = [p for p in path[len(base):].split("/") if p]
         if len(parts) < 3 or parts[0] != "namespaces" or parts[2] != "tables":
@@ -436,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"metadata": doc, "config": {}})
         loc = _write_metadata(name, doc, 0)
         return self._send(200, {"metadata-location": loc, "metadata": doc,
-                                "config": {}})
+                                "config": _child_config(name)})
 
     def _commit_table(self, name, req, key=""):
         entry = WRITTEN.get(name)
@@ -524,12 +622,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = unquote(urlparse(self.path).path)
+        if path.startswith("/test/oauth/"):
+            return self._send(
+                200, {"grants": GRANTS.get(path[len("/test/oauth/"):], [])})
         if path == "/v1/config":
             if not self._authorized():
                 return self._error(401, "NotAuthorizedException", "no bearer")
+            overrides = {"prefix": PREFIX}
+            if urlparse(self.path).query == "warehouse=oauth-moved":
+                overrides["oauth2-server-uri"] = "v1/other/tokens"
             return self._send(200, {
                 "defaults": {"clients": "4"},
-                "overrides": {"prefix": PREFIX},
+                "overrides": overrides,
                 "endpoints": [
                     "GET /v1/{prefix}/namespaces",
                     "GET /v1/{prefix}/namespaces/{namespace}/tables",
@@ -571,7 +675,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(
                     404, "NoSuchTableException", "no table " + parts[3])
             return self._send(200, {"metadata-location": entry[0],
-                                    "metadata": entry[1], "config": {}})
+                                    "metadata": entry[1],
+                                    "config": _child_config(parts[3])})
 
         if (len(parts) == 3 and parts[0] == "namespaces"
                 and parts[2] == "tables" and parts[1] == WRITE_NAMESPACE):

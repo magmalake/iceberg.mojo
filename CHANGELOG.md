@@ -17,6 +17,19 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
   with JSON both ways and `validate`; `read_view_metadata` and
   `write_view_metadata` for the files, gzipped by default. No catalog has view
   operations.
+- OAuth2 login for `RestCatalog`: `config.with_credential("id:secret")`, or
+  Iceberg Java's properties (`credential`, `scope`, `oauth2-server-uri`,
+  `audience`, `resource`, `token-refresh-enabled`, `token-exchange-enabled`,
+  `token-expires-in-ms`). The token is renewed before it expires, by exchange
+  or with the credentials. `rest.auth.oauth2.trust-server-uri = false` keeps
+  the server from choosing the token endpoint.
+- Commits through `RestCatalog` use the token a table's `config` carries,
+  exchanging it first when it is a typed one.
+
+### Changed
+
+- `RestCatalog.connect` takes `token` and the OAuth2 properties from the
+  server's config, not only `prefix`.
 
 ### Fixed
 

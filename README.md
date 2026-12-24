@@ -1161,6 +1161,39 @@ per-prefix STS credential is used for exactly the objects it was issued for.
 `Authorization: Bearer` and echoes the delegation header back, so the client's
 headers are proved rather than assumed.
 
+**OAuth2.** With client credentials the catalog logs in by itself:
+
+```mojo
+var config = RestCatalogConfig("https://catalog.example.com")
+config.with_credential("client-id:client-secret", scope="PRINCIPAL_ROLE:ALL")
+var catalog = RestCatalog(config^, FileIO.local())
+catalog.connect()
+```
+
+`config.apply_properties` takes the same settings under Iceberg Java's names:
+
+| property | default | |
+|---|---|---|
+| `credential` | | `client-id:client-secret`, or only a secret |
+| `scope` | `catalog` | |
+| `oauth2-server-uri` | `v1/oauth/tokens` | a URL, or a path under the catalog |
+| `audience`, `resource` | | sent when set |
+| `token-refresh-enabled` | `true` | renew the token before it expires |
+| `token-exchange-enabled` | `true` | renew it by exchange before trying the credentials |
+| `token-expires-in-ms` | `3600000` | a token's assumed life when the server does not say |
+| `rest.auth.oauth2.trust-server-uri` | `true` | `false`: the server's config cannot change `oauth2-server-uri`, which must then be a full URL |
+
+There is no background thread: each request first checks the token, and renews
+it in the last tenth (at most five minutes) of its life. Copies of a catalog
+share one token, across threads too. The server's config can set all of these
+but `credential` and the last one; an HTTPS catalog cannot move the token
+endpoint to plain HTTP. A token given with `with_token` is used as it is and
+never renewed. When a table's `config` carries a token of its own, commits to
+that table use it.
+
+Tested against the mock, which issues tokens and refuses them once they expire;
+not against a real identity provider.
+
 **SigV4.** With PyIceberg's properties — `rest.sigv4-enabled`,
 `rest.signing-name` (default `execute-api`), `rest.signing-region` and the
 `client.*` credentials — every request is signed with AWS SigV4 instead of
@@ -1892,6 +1925,7 @@ reads them, so CI still checks that we read Spark's files.
 | `iceberg.io` | `FileIO` over local, S3, GCS, Azure and HTTP |
 | `iceberg.catalog.filesystem` | `Table`, `AppendFiles`, `FilesystemCatalog` |
 | `iceberg.catalog.rest` | `RestCatalog`, `RestCatalogConfig`, `LoadTableResult` |
+| `iceberg.catalog.oauth2` | `OAuth2Config`, `OAuth2Session`: tokens for `RestCatalog` |
 | `iceberg.catalog.sql` | `SqlCatalog`, `NamespacePropertiesUpdateSummary` — local dev / PyIceberg parity, not production connectivity |
 
 ```mojo

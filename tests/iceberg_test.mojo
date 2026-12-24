@@ -44,7 +44,6 @@ from iceberg.catalog.rest import (
     RestCatalog,
     RestCatalogConfig,
     encode_namespace,
-    url_encode,
     ACCESS_DELEGATION_HEADER,
     VENDED_CREDENTIALS,
 )
@@ -112,7 +111,7 @@ from iceberg.batch import (
     list_at,
     strings_at,
 )
-from iceberg.util import now_ms, random_long, uuid4, zero_pad
+from iceberg.util import now_ms, random_long, url_encode, uuid4, zero_pad
 from iceberg.inspect import (
     METADATA_TABLES,
     arrow_cell_json,

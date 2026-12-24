@@ -21,6 +21,7 @@ Three layers, separable and separately tested:
 """
 
 from std.collections import Dict
+from std.memory import ArcPointer
 
 from objectstore.http import Header, HttpClient, Response
 from parquet import RecordBatch
@@ -57,11 +58,12 @@ from ..update_schema import (
     schema_update_body,
 )
 from ..update_spec import UpdateSpec, prepare_spec_update, spec_update_body
-from ..util import uuid4
+from ..util import url_encode, uuid4
 from ..write import WriteOptions, write_data_files
 from ..variant import check_variant_rules
 from .aws import AwsSigner
 from .filesystem import Table
+from .oauth2 import OAuth2Config, OAuth2Session
 
 
 comptime ACCESS_DELEGATION_HEADER = String("X-Iceberg-Access-Delegation")
@@ -147,6 +149,8 @@ struct RestCatalogConfig(Copyable, Movable):
     var sigv4: Bool
     """Sign every request with SigV4 (`rest.sigv4-enabled`)."""
     var signer: AwsSigner
+    var oauth2: OAuth2Config
+    """How `RestCatalog` obtains and renews a token (`with_credential`)."""
 
     def __init__(out self, var uri: String):
         var u = uri^
@@ -161,10 +165,23 @@ struct RestCatalogConfig(Copyable, Movable):
         self.extra_headers = []
         self.sigv4 = False
         self.signer = AwsSigner()
+        self.oauth2 = OAuth2Config()
 
     def with_token(mut self, var token: String):
         self.token = token^
         self.has_token = True
+
+    def with_credential(
+        mut self, var credential: String, var scope: String = ""
+    ):
+        """Log in with OAuth2 client credentials (`client-id:client-secret`),
+        for `scope` or else `catalog`.
+
+        `RestCatalog` obtains the token, and renews it before it expires. It
+        is used instead of a `with_token` one."""
+        self.oauth2.properties["credential"] = credential^
+        if scope != "":
+            self.oauth2.properties["scope"] = scope^
 
     def with_warehouse(mut self, var warehouse: String):
         self.warehouse = warehouse^
@@ -175,7 +192,9 @@ struct RestCatalogConfig(Copyable, Movable):
         self.sigv4 = True
 
     def apply_properties(mut self, props: Dict[String, String]) raises:
-        """PyIceberg's REST catalog properties: `token`, `warehouse`, and
+        """PyIceberg's REST catalog properties: `token`, `warehouse`, the
+        OAuth2 ones (`credential`, `scope`, `oauth2-server-uri` and the rest;
+        see `iceberg.catalog.oauth2`), and
         `rest.sigv4-enabled` with `rest.signing-name` (default `execute-api`;
         `glue` for Glue's Iceberg endpoint), `rest.signing-region` and the
         `client.*` credentials (see `iceberg.catalog.aws`)."""
@@ -183,6 +202,7 @@ struct RestCatalogConfig(Copyable, Movable):
             self.with_token(props["token"])
         if "warehouse" in props:
             self.with_warehouse(props["warehouse"])
+        self.oauth2.apply_properties(props)
         var enabled = props.get("rest.sigv4-enabled", "false").lower()
         if enabled == "true" or enabled == "1":
             var service = props.get("rest.signing-name", "execute-api")
@@ -227,11 +247,16 @@ struct RestCatalogConfig(Copyable, Movable):
         return self.tables_url(namespace) + "/" + url_encode(table)
 
     def headers(self) -> List[Header]:
+        """The headers of every request, with the `with_token` token. A
+        `RestCatalog` puts the token of its OAuth2 session there instead."""
+        return self.headers_with(self.token if self.has_token else "")
+
+    def headers_with(self, bearer: String) -> List[Header]:
         var out = List[Header]()
         out.append(Header("Accept", "application/json"))
         out.append(Header("Content-Type", "application/json"))
-        if self.has_token:
-            out.append(Header("Authorization", "Bearer " + self.token))
+        if bearer != "":
+            out.append(Header("Authorization", "Bearer " + bearer))
         if self.vend_credentials:
             out.append(Header(ACCESS_DELEGATION_HEADER, VENDED_CREDENTIALS))
         for k in range(len(self.extra_headers)):
@@ -247,8 +272,8 @@ struct RestCatalogConfig(Copyable, Movable):
         return self.signer.sign(method, url, self.headers(), body)
 
     def apply_config(mut self, body: String) raises:
-        """Absorb a `GET /v1/config` response: `overrides`, `defaults`, `prefix`.
-        """
+        """Absorb a `GET /v1/config` response: `prefix`, `token` and the
+        OAuth2 properties, from `overrides` and then `defaults`."""
         var doc = parse_json(body)
         var overrides = doc.string_map(doc.root, "overrides")
         var defaults = doc.string_map(doc.root, "defaults")
@@ -256,6 +281,11 @@ struct RestCatalogConfig(Copyable, Movable):
             self.prefix = overrides["prefix"]
         elif "prefix" in defaults:
             self.prefix = defaults["prefix"]
+        if "token" in overrides:
+            self.with_token(overrides["token"])
+        elif "token" in defaults and not self.has_token:
+            self.with_token(defaults["token"])
+        self.oauth2.apply_server(defaults, overrides, self.uri)
 
     # ── responses that need no transport ───────────────────────────────────
     @staticmethod
@@ -299,33 +329,6 @@ def encode_namespace(dotted: String) -> String:
         else:
             out.append(b[k])
     return String(StringSpan(unsafe_from_utf8=Span(out)))
-
-
-comptime _HEXUP = String("0123456789ABCDEF")
-
-
-def url_encode(s: String) -> String:
-    """Percent-encode everything outside the unreserved set."""
-    var out = String("")
-    var b = s.as_bytes()
-    for k in range(len(b)):
-        var c = b[k]
-        var unreserved = (
-            (c >= 48 and c <= 57)
-            or (c >= 65 and c <= 90)
-            or (c >= 97 and c <= 122)
-            or c == 45
-            or c == 46
-            or c == 95
-            or c == 126
-        )
-        if unreserved:
-            out += String(StringSpan(unsafe_from_utf8=Span(b)[k : k + 1]))
-        else:
-            out += "%"
-            out += String(_HEXUP[byte=Int(c >> 4)])
-            out += String(_HEXUP[byte=Int(c & 0xF)])
-    return out^
 
 
 # ── the socket ──────────────────────────────────────────────────────────────
@@ -383,7 +386,7 @@ struct RestCatalog(Copyable, Movable):
 
     ```mojo
     var cat = RestCatalog("https://catalog.example.com")
-    cat.config.with_token(token)
+    cat.config.with_token(token)         # or with_credential("id:secret")
     cat.config.vend_credentials = True
     cat.connect()                        # GET /v1/config, absorb the prefix
     var t = cat.load_table("db", "orders")
@@ -399,21 +402,59 @@ struct RestCatalog(Copyable, Movable):
     var io: FileIO
     """The `FileIO` template every loaded table starts from — rebases and
     storage properties set here survive into each table."""
+    var auth: ArcPointer[OAuth2Session]
+    """The OAuth2 tokens; copies of this catalog share them."""
 
     def __init__(out self, var uri: String):
         self.config = RestCatalogConfig(uri^)
         self.client = HttpClient()
         self.io = FileIO.local()
+        self.auth = ArcPointer(OAuth2Session())
 
     def __init__(out self, var config: RestCatalogConfig, var io: FileIO):
         self.config = config^
         self.client = HttpClient()
         self.io = io^
+        self.auth = ArcPointer(OAuth2Session())
+
+    def _static_token(self) -> String:
+        return self.config.token.copy() if self.config.has_token else String()
+
+    def _headers(self, table_url: String = "") raises -> List[Header]:
+        """`config.headers()` with a token that is good now: the one the
+        catalog issued for the table at `table_url`, if it did."""
+        return self.config.headers_with(
+            self.auth[].bearer(
+                self.config.oauth2,
+                self.config.uri,
+                self._static_token(),
+                self.client,
+                table_url,
+            )
+        )
+
+    def _request_headers(
+        self, method: String, url: String, body: Span[UInt8, _]
+    ) raises -> List[Header]:
+        """`_headers()`, signed with SigV4 when it is enabled."""
+        if not self.config.sigv4:
+            return self._headers()
+        return self.config.signer.sign(method, url, self._headers(), body)
+
+    def _note_table(
+        self, namespace: String, table: String, config: Dict[String, String]
+    ):
+        self.auth[].note_table(
+            self.config.oauth2,
+            self._static_token(),
+            self.config.load_table_url(namespace, table),
+            config,
+        )
 
     def _get(self, url: String, what: String) raises -> String:
         var resp = self.client.get(
             url,
-            self.config.request_headers(
+            self._request_headers(
                 "GET", url, Span[UInt8, ImmUnsafeUntrackedOrigin]()
             ),
         )
@@ -426,7 +467,7 @@ struct RestCatalog(Copyable, Movable):
         var resp = self.client.post(
             url,
             body.as_bytes(),
-            self.config.request_headers("POST", url, body.as_bytes()),
+            self._request_headers("POST", url, body.as_bytes()),
         )
         if not resp.ok():
             var err = rest_error(what, resp)
@@ -453,18 +494,20 @@ struct RestCatalog(Copyable, Movable):
     def load_table_result(
         self, namespace: String, table: String
     ) raises -> LoadTableResult:
-        return LoadTableResult.parse(
+        var res = LoadTableResult.parse(
             self._get(
                 self.config.load_table_url(namespace, table),
                 "loadTable " + namespace + "." + table,
             )
         )
+        self._note_table(namespace, table, res.config)
+        return res^
 
     def table_exists(self, namespace: String, table: String) raises -> Bool:
         var url = self.config.load_table_url(namespace, table)
         var resp = self.client.head(
             url,
-            self.config.request_headers(
+            self._request_headers(
                 "HEAD", url, Span[UInt8, ImmUnsafeUntrackedOrigin]()
             ),
         )
@@ -514,7 +557,7 @@ struct RestCatalog(Copyable, Movable):
         rather than applying it twice.
         """
         var url = self.config.commit_table_url(namespace, table)
-        var headers = self.config.headers()
+        var headers = self._headers(url)
         headers.append(Header("Idempotency-Key", idempotency_key))
         if self.config.sigv4:
             headers = self.config.signer.sign(
@@ -1239,6 +1282,7 @@ struct RestCatalog(Copyable, Movable):
             "createTable " + namespace + "." + table,
         )
         var res = LoadTableResult.parse(text)
+        self._note_table(namespace, table, res.config)
         var io = self.io.copy()
         for entry in res.config.items():
             io.set(entry.key, entry.value)

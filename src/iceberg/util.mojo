@@ -9,6 +9,8 @@ operating system (`/dev/urandom`), not drawn from `std.random`: that
 generator starts from the same state in every process unless something seeds
 it, so two processes committing to one table at once would draw the same
 snapshot ids and file names and overwrite each other's manifest lists.
+
+`url_encode` is here because both the REST catalog and its OAuth2 client use it.
 """
 
 from std.ffi import external_call
@@ -94,3 +96,30 @@ def zero_pad(v: Int, width: Int) -> String:
     for _ in range(width - s.byte_length()):
         out += "0"
     return out + s
+
+
+comptime _HEXUP = String("0123456789ABCDEF")
+
+
+def url_encode(s: String) -> String:
+    """Percent-encode everything outside the unreserved set."""
+    var out = String("")
+    var b = s.as_bytes()
+    for k in range(len(b)):
+        var c = b[k]
+        var unreserved = (
+            (c >= 48 and c <= 57)
+            or (c >= 65 and c <= 90)
+            or (c >= 97 and c <= 122)
+            or c == 45
+            or c == 46
+            or c == 95
+            or c == 126
+        )
+        if unreserved:
+            out += String(StringSpan(unsafe_from_utf8=Span(b)[k : k + 1]))
+        else:
+            out += "%"
+            out += String(_HEXUP[byte=Int(c >> 4)])
+            out += String(_HEXUP[byte=Int(c & 0xF)])
+    return out^
