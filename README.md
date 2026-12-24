@@ -1241,6 +1241,11 @@ The URI is libpq's, so every conninfo option works — `sslmode=require`,
 string SQLAlchemy takes, which is how PyIceberg is pointed at the same rows
 (`postgresql+psycopg://…`).
 
+Views that Java's `JdbcCatalog` or newer PyIceberg keep in the same
+`iceberg_tables` (its `iceberg_type` column says which rows are views) are left
+alone: no table operation lists, loads, commits to, renames or drops one. There
+are no view operations, and the column is never added to a catalog without it.
+
 Namespaces are dot-joined strings (`"db.sub"`), matching PyIceberg's own
 `SqlCatalog` convention; nested namespaces are a `LIKE`-prefix match over that
 string, escaped the same way PyIceberg escapes `%`, `_` and the escape

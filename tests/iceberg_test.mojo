@@ -4732,6 +4732,143 @@ def test_sql_catalog_reports_a_duplicate_key() raises:
         _sql_catalog_reports_a_duplicate_key_on(backend)
 
 
+comptime VIEW_LOCATION = String("s3://elsewhere/metadata/00000-v.metadata.json")
+
+
+def _add_view_row(mut cat: SqlCatalog, namespace: String, name: String) raises:
+    """A view's row, as Java's `JdbcCatalog` and newer PyIceberg write it."""
+    _ = cat.driver.execute(
+        (
+            "INSERT INTO iceberg_tables (catalog_name, table_namespace,"
+            " table_name, metadata_location, previous_metadata_location,"
+            " iceberg_type) VALUES (?,?,?,?,NULL,'VIEW')"
+        ),
+        [cat.name, namespace, name, VIEW_LOCATION],
+    )
+
+
+def _assert_view_untouched(
+    cat: SqlCatalog, namespace: String, name: String, what: String
+) raises:
+    var rows = cat.driver.query(
+        (
+            "SELECT metadata_location, iceberg_type FROM iceberg_tables WHERE"
+            " catalog_name=? AND table_namespace=? AND table_name=?"
+        ),
+        [cat.name, namespace, name],
+    )
+    assert_equal(len(rows), 1, what + " must leave the view's row")
+    assert_equal(rows[0][0].value(), VIEW_LOCATION, what)
+    assert_equal(rows[0][1].value(), "VIEW", what)
+
+
+def _sql_catalog_leaves_views_alone_on(backend: String) raises:
+    """Views share `iceberg_tables` with tables once another program has added
+    the `iceberg_type` column (Java's V1 schema). No table operation may see
+    one, and none may change one."""
+    var cat = fresh_sql_catalog("views", backend)
+    var schema = Schema.parse(WRITE_SCHEMA)
+    cat.create_namespace("db")
+    _ = cat.create_table("db", "old", schema)
+    # Another program migrates the catalog while `cat` has it open.
+    _ = cat.driver.execute(
+        "ALTER TABLE iceberg_tables ADD COLUMN iceberg_type VARCHAR(5)"
+    )
+    var made = cat.create_table("db", "new", schema)
+    _ = cat.driver.execute(
+        "UPDATE iceberg_tables SET iceberg_type='TABLE' WHERE table_name='new'"
+    )
+    _add_view_row(cat, "db", "v")
+
+    # NULL (`old`) and 'TABLE' (`new`) are tables; 'VIEW' is not.
+    var names = cat.list_tables("db")
+    _sort_strings(names)
+    assert_equal(len(names), 2, "a view is not listed as a table")
+    assert_equal(names[0], "new")
+    assert_equal(names[1], "old")
+
+    with assert_raises(contains="table does not exist: db.v"):
+        _ = cat.load_table("db", "v")
+    assert_false(cat.table_exists("db", "v"))
+
+    with assert_raises(contains="table does not exist: db.v"):
+        cat.drop_table("db", "v")
+    _assert_view_untouched(cat, "db", "v", "drop_table")
+
+    with assert_raises(contains="table does not exist: db.v"):
+        _ = cat.rename_table("db", "v", "db", "w")
+    _assert_view_untouched(cat, "db", "v", "rename_table from a view")
+
+    with assert_raises(contains="view with the same name already exists: db.v"):
+        _ = cat.create_table("db", "v", schema)
+    _assert_view_untouched(cat, "db", "v", "create_table")
+    assert_false(
+        cat.io.exists(cat.table_location("db", "v") + "/metadata"),
+        "a refused create writes nothing",
+    )
+
+    with assert_raises(contains="view with the same name already exists: db.v"):
+        _ = cat.rename_table("db", "new", "db", "v")
+    _assert_view_untouched(cat, "db", "v", "rename_table onto a view")
+    assert_true(cat.table_exists("db", "new"))
+    # Onto a table it is still the old error.
+    with assert_raises(contains="table already exists: db.old"):
+        _ = cat.rename_table("db", "new", "db", "old")
+
+    # The swap itself, given the view's own location.
+    assert_false(cat._guarded_swap("db", "v", VIEW_LOCATION, "elsewhere"))
+    _assert_view_untouched(cat, "db", "v", "a commit")
+
+    # Tables of both kinds still take commits, renames and drops.
+    var batches = List[RecordBatch]()
+    batches.append(write_batch(schema, 0, 2))
+    for name in names:
+        var after = cat.append("db", name, batches)
+        assert_equal(after.scan().to_table().num_rows(), 2, name)
+    var moved = cat.rename_table("db", "new", "db", "newer")
+    assert_equal(moved.metadata.table_uuid, made.metadata.table_uuid)
+    cat.drop_table("db", "newer")
+    cat.drop_table("db", "old")
+    assert_equal(len(cat.list_tables("db")), 0)
+
+    # Only the view is left, and it holds the namespace open.
+    with assert_raises(contains="is not empty: 1 views exist"):
+        cat.drop_namespace("db")
+    assert_true(cat.namespace_exists("db"))
+    assert_equal(cat.load_namespace_properties("db")["exists"], "true")
+    _assert_view_untouched(cat, "db", "v", "drop_namespace")
+
+    # The same name in another namespace is free.
+    cat.create_namespace("other")
+    _ = cat.create_table("other", "v", schema)
+    assert_true(cat.table_exists("other", "v"))
+    cat.drop_table("other", "v")
+    cat.drop_namespace("other")
+
+
+def test_sql_catalog_leaves_views_alone() raises:
+    for backend in sql_catalog_backends():
+        _sql_catalog_leaves_views_alone_on(backend)
+
+
+def _sql_catalog_never_alters_the_schema_on(backend: String) raises:
+    """A catalog without `iceberg_type` works, and does not gain it."""
+    var cat = fresh_sql_catalog("v0-schema", backend)
+    cat.create_namespace("db")
+    _ = cat.create_table("db", "t", Schema.parse(WRITE_SCHEMA))
+    _ = cat.rename_table("db", "t", "db", "u")
+    assert_equal(len(cat.list_tables("db")), 1)
+    cat.drop_table("db", "u")
+    cat.drop_namespace("db")
+    with assert_raises(contains="iceberg_type"):
+        _ = cat.driver.query("SELECT iceberg_type FROM iceberg_tables")
+
+
+def test_sql_catalog_never_alters_the_schema() raises:
+    for backend in sql_catalog_backends():
+        _sql_catalog_never_alters_the_schema_on(backend)
+
+
 def fresh_catalog(scenario: String) raises -> FilesystemCatalog:
     """A warehouse of this test's own, emptied first."""
     var root = WRITE_ROOT + "/" + scenario
