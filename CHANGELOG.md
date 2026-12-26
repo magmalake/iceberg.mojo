@@ -10,6 +10,10 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+### Changed
+
+- Depends on parquet-mojo, which now has every codec, instead of parquet-full-mojo.
+
 ## [0.17.2] - 2026-12-25
 
 ### Changed

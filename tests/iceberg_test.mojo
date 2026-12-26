@@ -171,7 +171,7 @@ from parquet import (
     WriterOptions,
 )
 from thrift import CompressionCodec
-from parquet_full import AllCodecs
+from parquet.codec import AllCodecs
 from parquet.arrow import (
     AT_FLOAT32,
     AT_FLOAT64,

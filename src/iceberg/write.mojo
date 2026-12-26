@@ -48,7 +48,7 @@ from parquet.arrow import (
     ArrayArena,
     ArrayData,
 )
-from parquet_full import AllCodecs
+from parquet.codec import AllCodecs
 from parquet.schema import REP_REPEATED, ParquetSchema
 from parquet.variant import (
     VT_BINARY,

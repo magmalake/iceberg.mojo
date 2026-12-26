@@ -49,7 +49,7 @@ from parquet.reader import (
 )
 from parquet.schema import LeafColumn
 from parquet.stats import SV_NONE, ScalarValue, TypedStats
-from parquet_full import AllCodecs
+from parquet.codec import AllCodecs
 from thrift import Type
 
 from .expressions import (
