@@ -122,7 +122,7 @@ what the bytes mean.
         ┌──────────────────────────────────────────────────────────┐
         │                    objectstore.mojo                      │
         │  FileIOResolver · local · http · s3 (SigV4) · gcs · azure │
-        │  HttpClient over libcurl — the REST catalog's socket      │
+        │  HttpClient over evloop — the REST catalog's socket       │
         └──────────────────────────────────────────────────────────┘
 ```
 
@@ -1134,8 +1134,7 @@ needs.
 
 ### REST catalog
 
-`RestCatalog` is `RestCatalogConfig` plus objectstore's libcurl-backed
-`HttpClient`:
+`RestCatalog` is `RestCatalogConfig` plus objectstore's `HttpClient`:
 
 ```mojo
 var catalog = RestCatalog("https://catalog.example.com")

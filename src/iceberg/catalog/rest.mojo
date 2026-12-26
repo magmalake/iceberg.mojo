@@ -1,10 +1,7 @@
 """Iceberg REST catalog — URLs, headers, responses, and the socket.
 
-The socket is objectstore.mojo's `HttpClient`, a libcurl-backed client behind a
-fixed-arity C shim. It exists because no Mojo HTTP package resolves from conda
-on either of this repo's environments (floki, flare, lightbug-http and
-fire-http were all tried; all reported "no candidates were found"), and an
-Iceberg REST catalog is HTTPS or nothing.
+The socket is objectstore.mojo's `HttpClient`: evloop's HTTP/1.1 client, with
+TLS through OpenSSL.
 
 Three layers, separable and separately tested:
 

@@ -51,9 +51,9 @@ jobs:
     steps:
       # This repo consumes sibling magmalake tins by source path
       # (`-I ../parquet.mojo/src`, …), so CI has to lay the siblings out next
-      # to it. The four FFI tins (objectstore, zstd, lz4, brotli) are *also*
-      # pixi git source dependencies, which is what installs their C shims into
-      # the environment; the checkouts here supply their Mojo sources.
+      # to it. objectstore, evloop, zstd, lz4 and brotli are
+      # *also* pixi git source dependencies, which install the C libraries they
+      # load; the checkouts here supply their Mojo sources.
       # sqlite.mojo and postgres.mojo are the same shape, for libsqlite and
       # libpq. threads.mojo has no shim at all — it calls the pthread symbols
       # libc already exports — so a source checkout is all it needs.
@@ -181,8 +181,8 @@ jobs:
         working-directory: iceberg.mojo
         run: pixi run lint
 
-      # Through `pixi run`, because the CLI dlopens the objectstore/zstd/lz4
-      # shims from $CONDA_PREFIX/lib and that variable only exists inside the
+      # Through `pixi run`, because the CLI dlopens OpenSSL and
+      # libbrotlienc from $CONDA_PREFIX/lib and that variable only exists inside the
       # environment.
       - name: CLI smoke
         working-directory: iceberg.mojo
