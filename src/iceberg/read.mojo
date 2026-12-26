@@ -74,7 +74,7 @@ from parquet.arrow import (
     ArrowType,
     bit_get,
 )
-from parquet_full import AllCodecs
+from parquet.codec import AllCodecs
 
 from .expressions import (
     Expr,

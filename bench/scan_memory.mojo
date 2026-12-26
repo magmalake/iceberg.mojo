@@ -23,7 +23,7 @@ from std.sys.info import CompilationTarget
 from std.time import perf_counter_ns
 
 from parquet import FileSink, ParquetWriter, WriterOptions
-from parquet_full import AllCodecs
+from parquet.codec import AllCodecs
 from thrift import CompressionCodec
 
 from iceberg.batch import ColumnBuilder, batch_of

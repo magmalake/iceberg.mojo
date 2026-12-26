@@ -24,7 +24,7 @@ from parquet import (
     WriterOptions,
 )
 from parquet.schema import LeafColumn
-from parquet_full import AllCodecs
+from parquet.codec import AllCodecs
 from thrift import Type
 
 from iceberg.batch import (

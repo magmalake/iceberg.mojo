@@ -96,7 +96,7 @@ lint-mojo = { git = "https://github.com/magmalake/lint.mojo.git", rev = "bf35f14
 # sqlite.mojo's package directory is `sqlite/` at its repo root, not `src/`;
 # postgres.mojo's is `src/postgres`, so it takes the usual `/src`.
 [activation.env]
-ICEBERG_INCLUDES = "-I src -I ../threads.mojo/src -I ../threads.mojo/compat -I ../hashes.mojo/src -I ../deflate.mojo/src -I ../avro.mojo/src -I ../thrift.mojo/src -I ../snappy.mojo/src -I ../parquet.mojo/src -I ../parquet.mojo/full/src -I ../arrow-mlake.mojo/src -I ../memory-region.mojo/src -I ../roaring.mojo/src -I ../objectstore.mojo/src -I ../evloop.mojo/src -I ../zstd.mojo/src -I ../lz4.mojo/src -I ../brotli.mojo/src -I ../sqlite.mojo -I ../postgres.mojo/src"
+ICEBERG_INCLUDES = "-I src -I ../threads.mojo/src -I ../threads.mojo/compat -I ../hashes.mojo/src -I ../deflate.mojo/src -I ../avro.mojo/src -I ../thrift.mojo/src -I ../snappy.mojo/src -I ../parquet.mojo/src -I ../arrow-mlake.mojo/src -I ../memory-region.mojo/src -I ../roaring.mojo/src -I ../objectstore.mojo/src -I ../evloop.mojo/src -I ../zstd.mojo/src -I ../lz4.mojo/src -I ../brotli.mojo/src -I ../sqlite.mojo -I ../postgres.mojo/src"
 
 [tasks]
 # Builds the test binary, brings up the REST mock (and MinIO and a throwaway
@@ -209,9 +209,7 @@ objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev 
 # flare's reactor and futures (Ehsan M. Kermani) outside its HTTP server.
 evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "1c061934a4282cbb0900c00eefc15b0ee04f29d4" }
 arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "7fac0346d5c9cb46c90048ac1098d2d3d6fab0d1" }
-# iceberg reads and writes ZSTD, so it wants the full codec set. This is the
-# tin in parquet.mojo's full/ subdirectory; it pulls parquet-mojo with it.
-parquet-full-mojo = { git = "https://github.com/magmalake/parquet.mojo", rev = "54e92d60a87cd02b23263ede2cfb2b7ed5cbc874", subdirectory = "full" }
+parquet-mojo = { git = "https://github.com/magmalake/parquet.mojo", rev = "e2066930a00dac8f4bff3bd8a71c10dc24ea01d6" }
 postgres-mojo = { git = "https://github.com/magmalake/postgres.mojo", rev = "0372a7ce8cc4d44307f1f9853c5e931e973bd313" }
 roaring-mojo = { git = "https://github.com/magmalake/roaring.mojo", rev = "f12b8a370a769d0698240e8d88809d92c14e06f4" }
 threads-mojo = { git = "https://github.com/magmalake/threads.mojo", rev = "d75b7b6b69eea084b1b86239c704f93cc6d13a13" }
@@ -232,9 +230,7 @@ objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev 
 # flare's reactor and futures (Ehsan M. Kermani) outside its HTTP server.
 evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "1c061934a4282cbb0900c00eefc15b0ee04f29d4" }
 arrow-mlake-mojo = { git = "https://github.com/magmalake/arrow-mlake.mojo", rev = "7fac0346d5c9cb46c90048ac1098d2d3d6fab0d1" }
-# iceberg reads and writes ZSTD, so it wants the full codec set. This is the
-# tin in parquet.mojo's full/ subdirectory; it pulls parquet-mojo with it.
-parquet-full-mojo = { git = "https://github.com/magmalake/parquet.mojo", rev = "54e92d60a87cd02b23263ede2cfb2b7ed5cbc874", subdirectory = "full" }
+parquet-mojo = { git = "https://github.com/magmalake/parquet.mojo", rev = "e2066930a00dac8f4bff3bd8a71c10dc24ea01d6" }
 postgres-mojo = { git = "https://github.com/magmalake/postgres.mojo", rev = "0372a7ce8cc4d44307f1f9853c5e931e973bd313" }
 roaring-mojo = { git = "https://github.com/magmalake/roaring.mojo", rev = "f12b8a370a769d0698240e8d88809d92c14e06f4" }
 threads-mojo = { git = "https://github.com/magmalake/threads.mojo", rev = "d75b7b6b69eea084b1b86239c704f93cc6d13a13" }
