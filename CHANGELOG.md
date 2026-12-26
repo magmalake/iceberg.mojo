@@ -10,9 +10,13 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-26
+
 ### Changed
 
 - Depends on parquet-mojo, which now has every codec, instead of parquet-full-mojo.
+- Pins objectstore-mojo 0.8.0, evloop-mojo 0.1.3, parquet-mojo 0.18.1, lz4-mojo 0.3.0, brotli-mojo 0.3.0.
+- libcurl is gone: requests go through evloop and OpenSSL. HTTP proxies (`https_proxy` and the like) are no longer used.
 
 ## [0.17.2] - 2026-12-25
 
