@@ -1,6 +1,6 @@
 # iceberg.mojo
 
-[![mojoshelf](https://mojoshelf.org/badge/iceberg-mojo.svg)](https://mojoshelf.org/tins/iceberg-mojo) [![mojo nightly](https://mojoshelf.org/badge/iceberg-mojo/nightly.svg)](https://mojoshelf.org/tins/iceberg-mojo) [![Used by](https://mojourney.dev/badge/magmalake/iceberg.mojo/used-by.svg)](https://mojourney.dev/repos/magmalake/iceberg.mojo#used-by) [![Mojo version](https://mojourney.dev/badge/magmalake/iceberg.mojo/mojo.svg)](https://mojourney.dev/repos/magmalake/iceberg.mojo)
+[![Mojo Forge](https://img.shields.io/badge/Mojo_Forge-iceberg-0ea5e9)](https://prefix.dev/channels/mojo-forge/packages/iceberg) [![Used by](https://mojourney.dev/badge/magmalake/iceberg.mojo/used-by.svg)](https://mojourney.dev/repos/magmalake/iceberg.mojo#used-by) [![Mojo version](https://mojourney.dev/badge/magmalake/iceberg.mojo/mojo.svg)](https://mojourney.dev/repos/magmalake/iceberg.mojo)
 
 > Part of [**magmalake**](https://magmalake.org) — data lake building blocks in Mojo.
 
@@ -1817,41 +1817,45 @@ A predicate on a *constant* column — an identity partition value, an
 
 ## Install
 
+`iceberg` is on [Mojo Forge](https://forge.mojolang.org), prebuilt for macOS (Apple silicon) and Linux (x86-64). It needs exactly Mojo 1.3.0:
+
 ```sh
-pixi shelf add iceberg-mojo
+pixi init app -c conda-forge -c https://conda.modular.com/max -c https://forge.mojolang.org && cd app
+pixi add "mojo-compiler==1.3.0" \
+    "https://forge.mojolang.org::iceberg" \
+    "https://forge.mojolang.org::avro" \
+    "https://forge.mojolang.org::brotli" \
+    "https://forge.mojolang.org::lz4" \
+    "https://forge.mojolang.org::snappy" \
+    "https://forge.mojolang.org::sqlite" \
+    "https://forge.mojolang.org::thrift"
 ```
 
-Working with a coding agent? `npx skills add mojoshelf/mojoshelf --skill mojoshelf-consume --yes` teaches it to find and install tins itself — it installs the `shelf` CLI too.
+Name all of them, with the `https://forge.mojolang.org::` part: conda-forge has other packages called
+`avro`, `brotli`, `lz4`, `snappy`, `sqlite` and `thrift`, and pixi looks for those there
+otherwise ([rattler#3458](https://github.com/conda/rattler/issues/3458)).
 
-That resolves the tin from [mojoshelf](https://mojoshelf.org) and adds it — along with the tins it depends on — as **pixi git source dependencies**. magmalake tins are not published to a conda channel, so `pixi add iceberg-mojo` will not find them.
+[mojoshelf](https://mojoshelf.org) has `iceberg-mojo` 0.17.2, which `pixi shelf add iceberg-mojo`
+builds from source. Newer versions are only on Mojo Forge. Use one or the other in a project: they install
+the same files.
 
-`iceberg-mojo` sits at the top of the stack, so this pulls every tin beneath it — that is expected, not a misconfiguration.
+### From source
 
-Consume it with:
+With any other compiler, check the libraries out beside this one and put their sources on
+the include path. A compiled package loads only in the compiler that built it.
 
 ```
--I ../iceberg.mojo/src -I ../hashes.mojo/src -I ../avro.mojo/src \
--I ../thrift.mojo/src -I ../snappy.mojo/src -I ../parquet.mojo/src \
--I ../roaring.mojo/src -I ../objectstore.mojo/src \
+-I ../iceberg.mojo/src -I ../parquet.mojo/src -I ../arrow-mlake.mojo/src \
+-I ../memory-region.mojo/src -I ../objectstore.mojo/src -I ../evloop.mojo/src \
+-I ../avro.mojo/src -I ../thrift.mojo/src -I ../roaring.mojo/src \
+-I ../hashes.mojo/src -I ../deflate.mojo/src -I ../snappy.mojo/src \
 -I ../zstd.mojo/src -I ../lz4.mojo/src -I ../brotli.mojo/src \
--I ../threads.mojo/src -I ../sqlite.mojo -I ../postgres.mojo/src
+-I ../threads.mojo/src -I ../threads.mojo/compat -I ../libc.mojo/src \
+-I ../sqlite.mojo -I ../postgres.mojo/src
 ```
 
-Sibling tins are consumed by **source path**, not as pixi packages:
-pixi-build-mojo emits a precompiled artifact built with the pinned
-`mojo-compiler` (1.3.0), and any other compiler refuses to load
-it. Source paths work with any compiler that can build the sources. The four FFI tins (objectstore, zstd, lz4, brotli) are *also*
-pixi git source dependencies, which is what installs their C shims into the
-environment; a consumer needs the same. sqlite.mojo and postgres.mojo (the SQL
-catalog's two backing stores) are the same shape — a git dependency purely so
-pixi installs `libsqlite` / `libpq`, with the Mojo source itself still coming
-from the path checkout — except sqlite.mojo's package directory is `sqlite/`
-at its repo root, not `src/`, so the include path is `-I ../sqlite.mojo`, not
-`-I ../sqlite.mojo/src`.
-threads.mojo has no shim at all — it calls the pthread symbols libc already
-exports — so a source checkout is all it needs. The same precompiled-package
-problem (a `.mojoc` loads only in the compiler that built it) rules out EmberJson, which is why `iceberg.json` is a small in-repo
-parser.
+Add `openssl`, `libbrotlienc`, `libsqlite` and `libpq` from conda-forge: they are loaded at
+run time, for HTTPS, for writing BROTLI and for the SQL catalog's two databases.
 
 ### Working on this repo instead
 
