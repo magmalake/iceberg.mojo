@@ -6,7 +6,7 @@ PyIceberg, never by this implementation. See `tests/fixtures/PROVENANCE.md`.
 """
 
 from std.collections import Dict
-from std.ffi import external_call
+import libc
 from std.memory import bitcast
 from std.os import getenv, makedirs
 from std.sys import argv
@@ -11011,7 +11011,7 @@ itself is 256 MB."""
 def _peak_rss_bytes() -> Int:
     """`ru_maxrss`: bytes on macOS, KiB on Linux."""
     var usage = List[Int64](length=18, fill=0)
-    _ = external_call["getrusage", Int32](Int32(0), usage.unsafe_ptr())
+    _ = libc.getrusage(0, usage.unsafe_ptr())
     # Two `timeval`s (16 bytes each), then `ru_maxrss`.
     comptime if CompilationTarget.is_linux():
         return Int(usage[4]) * 1024
@@ -15320,7 +15320,6 @@ def test_rest_409_reapplies_the_same_change() raises:
 # the clock (`now_ms`) instead; the local tests backdate files with
 # `utimes(2)` and use the real defaults.
 
-from std.ffi import external_call
 from std.os.path import exists as path_exists
 from std.time import sleep
 
@@ -15415,16 +15414,13 @@ def _orph_same_state(table: Table, before: Dict[Int64, List[Int64]]) raises:
 def _orph_set_mtime(path: String, ms: Int64):
     """`utimes(2)`: both timestamps to `ms`. Two `timeval`s, each 16 bytes on
     the 64-bit targets this runs on (macOS pads its 32-bit `tv_usec`)."""
-    var c = List[UInt8](capacity=path.byte_length() + 1)
-    for b in path.as_bytes():
-        c.append(b)
-    c.append(0)
+    var c = path
     var sec = ms // 1000
     var usec = (ms % 1000) * 1000
     var tv: List[Int64] = [sec, usec, sec, usec]
-    _ = external_call["utimes", Int32](c.unsafe_ptr(), Int(tv.unsafe_ptr()))
-    _ = c^
-    _ = tv^
+    _ = libc.utimes(
+        c.as_c_string_span(), Optional(tv.unsafe_ptr().as_imm())
+    )
 
 
 def _orph_age_everything(dir: String, ms: Int64) raises:

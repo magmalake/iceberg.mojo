@@ -37,7 +37,7 @@ consumer. Flat columns only; `export_shared` refuses a nested one rather than
 writing something the consumer would misread.
 """
 
-from std.ffi import external_call
+import libc
 
 from stdin_lines import StdinLines
 from std.os import getenv
@@ -139,7 +139,7 @@ def main() raises:
     # decode in parallel, and they share an output directory. Without it two
     # workers both write `batch-0` and whichever consumer reads second finds
     # a file the first one has already unlinked.
-    var pid = Int(external_call["getpid", Int32]())
+    var pid = Int(libc.getpid())
     var stdin = StdinLines()
     var seq = 0
     while True:

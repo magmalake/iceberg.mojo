@@ -16,7 +16,7 @@ location reads through `$AWS_ENDPOINT_URL_S3` with `$ICEBERG_SCAN_REBASE`
 """
 
 from std.collections import Dict
-from std.ffi import external_call
+import libc
 from std.os import getenv, makedirs
 from std.sys import argv
 from std.sys.info import CompilationTarget
@@ -49,7 +49,7 @@ def peak_rss_bytes() -> Int:
     """This process's peak resident size: `ru_maxrss`, bytes on macOS and
     KiB on Linux."""
     var usage = List[Int64](length=18, fill=0)
-    _ = external_call["getrusage", Int32](Int32(0), usage.unsafe_ptr())
+    _ = libc.getrusage(0, usage.unsafe_ptr())
     # Two `timeval`s (16 bytes each) come first, then `ru_maxrss`.
     var raw = Int(usage[4])
     comptime if CompilationTarget.is_linux():
