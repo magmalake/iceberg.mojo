@@ -10,6 +10,13 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-26
+
+### Fixed
+
+- Pins objectstore-mojo 0.8.1: a process forked after a request no longer
+  shares its parent's connections, which could mix up their responses.
+
 ## [0.18.0] - 2026-12-26
 
 ### Changed

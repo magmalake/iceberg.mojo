@@ -1,6 +1,6 @@
 [workspace]
 name = "iceberg-mojo"
-version = "0.18.0"
+version = "0.18.1"
 authors = ["Marius S <39998+winding-lines@users.noreply.github.com>"]
 description = "Native pure-Mojo Apache Iceberg — table metadata, snapshots, partition transforms, expressions, manifests, scan planning, multi-core data reads including nested columns, and writes: append, delete, overwrite and deletion vectors."
 preview = ["pixi-build"]
@@ -33,7 +33,7 @@ platforms = ["osx-arm64", "linux-64"]
 # `mojo-compiler` because `fmt` and `format-check` need the `mojo format` that
 # only the bigger package ships.
 mojo = "==1.3.0"
-objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "deedab958b60e67b93e67a8181793c589df12f88" }
+objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "7be1316ff4179ae0935314e12ba81185ee181ce5" }
 # The scan's pipelined open (objectstore.aio futures): magmalake/evloop.mojo,
 # flare's reactor and futures (Ehsan M. Kermani) outside its HTTP server.
 evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "980207c3901d2261c452c37638881ab135efcd7e" }
@@ -177,7 +177,7 @@ SHLIB_EXT = ".so"
 # Conda package name is iceberg-mojo; the Mojo import stays `from iceberg import …`.
 [package]
 name = "iceberg-mojo"
-version = "0.18.0"
+version = "0.18.1"
 description = "Native pure-Mojo Apache Iceberg — table metadata, snapshots, partition transforms, expressions, manifests, scan planning, multi-core data reads including nested columns, and writes: append, delete, overwrite and deletion vectors."
 homepage = "https://magmalake.dev"
 repository = "https://github.com/magmalake/iceberg.mojo"
@@ -207,7 +207,7 @@ deflate-mojo = { git = "https://github.com/magmalake/deflate.mojo", rev = "5a793
 avro-mojo = { git = "https://github.com/magmalake/avro.mojo", rev = "c39702407cb50150447b6cdba1f747a3f099a452" }
 hashes-mojo = { git = "https://github.com/magmalake/hashes.mojo", rev = "979edcd0dcd487eaf0a768b36bc4b65fb18b67c1" }
 lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "4a6c16a444ffa0b3c77e8b329aa420348caa2d0b" }
-objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "deedab958b60e67b93e67a8181793c589df12f88" }
+objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "7be1316ff4179ae0935314e12ba81185ee181ce5" }
 # The scan's pipelined open (objectstore.aio futures): magmalake/evloop.mojo,
 # flare's reactor and futures (Ehsan M. Kermani) outside its HTTP server.
 evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "980207c3901d2261c452c37638881ab135efcd7e" }
@@ -228,7 +228,7 @@ deflate-mojo = { git = "https://github.com/magmalake/deflate.mojo", rev = "5a793
 avro-mojo = { git = "https://github.com/magmalake/avro.mojo", rev = "c39702407cb50150447b6cdba1f747a3f099a452" }
 hashes-mojo = { git = "https://github.com/magmalake/hashes.mojo", rev = "979edcd0dcd487eaf0a768b36bc4b65fb18b67c1" }
 lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "4a6c16a444ffa0b3c77e8b329aa420348caa2d0b" }
-objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "deedab958b60e67b93e67a8181793c589df12f88" }
+objectstore-mojo = { git = "https://github.com/magmalake/objectstore.mojo", rev = "7be1316ff4179ae0935314e12ba81185ee181ce5" }
 # The scan's pipelined open (objectstore.aio futures): magmalake/evloop.mojo,
 # flare's reactor and futures (Ehsan M. Kermani) outside its HTTP server.
 evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "980207c3901d2261c452c37638881ab135efcd7e" }
