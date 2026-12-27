@@ -9,7 +9,8 @@ arrives at once.
 This reads a block at a time and hands back lines from it.
 """
 
-from std.ffi import external_call
+import libc
+from std.ffi import c_size_t
 
 
 struct StdinLines(Movable):
@@ -34,9 +35,7 @@ struct StdinLines(Movable):
         comptime CHUNK = 1 << 16
         var scratch = List[UInt8]()
         scratch.resize(unsafe_uninit_length=CHUNK)
-        var n = external_call["read", Int](
-            Int32(0), scratch.unsafe_ptr(), CHUNK
-        )
+        var n = libc.read(0, scratch.unsafe_ptr(), c_size_t(CHUNK))
         if n <= 0:
             self.eof = True
             return False

@@ -13,7 +13,7 @@ snapshot ids and file names and overwrite each other's manifest lists.
 `url_encode` is here because both the REST catalog and its OAuth2 client use it.
 """
 
-from std.ffi import external_call
+import libc
 from std.random import random_ui64, seed
 
 
@@ -23,8 +23,7 @@ comptime _HEX = String("0123456789abcdef")
 def now_ms() -> Int64:
     """Milliseconds since the Unix epoch."""
     var ts = List[Int64](length=2, fill=0)
-    var p = ts.unsafe_ptr()
-    _ = external_call["clock_gettime", Int32](Int32(0), p)
+    _ = libc.clock_gettime(0, ts.unsafe_ptr())
     return ts[0] * 1000 + ts[1] // 1000000
 
 
@@ -40,7 +39,7 @@ def _os_random() -> Tuple[UInt64, UInt64]:
         pass
     var got = len(buf)
     if got < 16:
-        var pid = Int(external_call["getpid", Int32]())
+        var pid = Int(libc.getpid())
         seed(Int(now_ms()) ^ (pid << 40) ^ Int(random_ui64(0, UInt64.max)))
         return (random_ui64(0, UInt64.max), random_ui64(0, UInt64.max))
     var hi = UInt64(0)

@@ -16,7 +16,7 @@ before it began. Object stores keep the claims alone: S3's listing is
 strongly consistent.
 """
 
-from std.ffi import external_call
+import libc
 from std.os import remove
 from std.os.path import exists as path_exists
 
@@ -44,32 +44,18 @@ struct VersionLock(Copyable, Movable):
     var busy: Bool
 
 
-def _c_path(path: String) -> List[UInt8]:
-    var out = List[UInt8](capacity=path.byte_length() + 1)
-    for b in path.as_bytes():
-        out.append(b)
-    out.append(0)
-    return out^
-
-
 def _link(existing: String, new: String) -> Bool:
     """`link(2)`: whether `new` was created, as another name of `existing`.
     It fails, atomically, if `new` exists."""
-    var a = _c_path(existing)
-    var b = _c_path(new)
-    var rc = external_call["link", Int32](a.unsafe_ptr(), b.unsafe_ptr())
-    _ = a^
-    _ = b^
-    return rc == 0
+    var a = existing
+    var b = new
+    return libc.link(a.as_c_string_span(), b.as_c_string_span()) == 0
 
 
 def _rename(old: String, new: String) -> Bool:
-    var a = _c_path(old)
-    var b = _c_path(new)
-    var rc = external_call["rename", Int32](a.unsafe_ptr(), b.unsafe_ptr())
-    _ = a^
-    _ = b^
-    return rc == 0
+    var a = old
+    var b = new
+    return libc.rename(a.as_c_string_span(), b.as_c_string_span()) == 0
 
 
 def _unlink(path: String):

@@ -10,6 +10,13 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-26
+
+### Changed
+
+- Calls C through the [`libc`](https://github.com/magmalake/libc.mojo) package, as its dependencies do.
+- Pins objectstore-mojo 0.8.2, evloop-mojo 0.2.0, parquet-mojo 0.18.2, arrow-mlake-mojo 0.5.4, postgres-mojo 0.4.7, threads-mojo 0.8.0, brotli-mojo 0.3.1.
+
 ## [0.18.1] - 2026-12-26
 
 ### Fixed

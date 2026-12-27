@@ -42,7 +42,8 @@ every delete by sequence number and partition.
 """
 
 from std.collections import Dict
-from std.ffi import external_call
+import libc
+from std.ffi import c_size_t
 from std.memory import unsafe_memcpy
 from std.sys.info import CompilationTarget
 
@@ -1701,16 +1702,9 @@ struct SparseFile(Movable):
         self.size = 0
 
     def __init__(out self, size: Int) raises:
-        # All `Int`, as memory-region declares mmap: one program may link both,
-        # and two `external_call`s of one symbol must agree.
         var addr = Int(
-            external_call["mmap", Int](
-                0,
-                size,
-                Int(_PROT_READ_WRITE),
-                Int(_map_anonymous()),
-                -1,
-                Int64(0),
+            libc.mmap(
+                c_size_t(size), _PROT_READ_WRITE, _map_anonymous(), -1, 0
             )
         )
         if addr == -1 or addr == 0:
@@ -1726,7 +1720,12 @@ struct SparseFile(Movable):
 
     def __deinit__(deinit self):
         if self.size > 0:
-            _ = external_call["munmap", Int32](self.addr, self.size)
+            _ = libc.munmap(
+                MutPointer[UInt8, MutUnsafeUntrackedOrigin](
+                    unsafe_from_address=self.addr
+                ),
+                c_size_t(self.size),
+            )
 
     def write(self, offset: Int, src: Span[UInt8, _]) raises:
         """Writes `src` at absolute file offset `offset`."""
