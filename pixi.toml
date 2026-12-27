@@ -41,16 +41,10 @@ evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "b4fec44
 zstd-mojo = { git = "https://github.com/magmalake/zstd.mojo", rev = "09214588c2df12562cef99ee1a93c01bbf92ed12" }
 lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "4a6c16a444ffa0b3c77e8b329aa420348caa2d0b" }
 brotli-mojo = { git = "https://github.com/magmalake/brotli.mojo", rev = "355113d2a4dd1cb351c086b6de6826eb0c438cda" }
-# sqlite.mojo (the SQL catalog's backing store) the same way: a git dependency
-# purely so pixi installs its transitive C lib, while ICEBERG_INCLUDES below
-# points the compiler at the source checkout instead of the built .mojopkg.
-# Pinned to a pushed rev past 0.3.1, the first with `Database.changes()` —
-# the row count the catalog's guarded UPDATE reads. The rev matters here and
-# not only in the source checkout because `sqlite` can resolve to this
-# package's installed .mojopkg rather than to the `-I ../sqlite.mojo` checkout.
-sqlite-mojo = { git = "https://github.com/magmalake/sqlite.mojo", rev = "fa7a325f59b93ca3d8c0e1c368f9231f89ffe7c4" }
-libsqlite = ">=3.45,<4"
-sqlite = ">=3.45,<4"
+# The SQL catalog's store: ehsanmok/sqlite 0.3.0, which installs as source, so
+# there is no checkout beside this one. It has the name of conda-forge's
+# package with the `sqlite3` command: an environment can hold only one of them.
+sqlite = { git = "https://github.com/ehsanmok/sqlite", rev = "ce6c5d990506e03e4330af768e4a5813e54d5622" }
 # postgres.mojo, the SQL catalog's other backend, on the same terms: the git
 # dependency is what installs libpq's dependency closure, while
 # ICEBERG_INCLUDES points the compiler at ../postgres.mojo/src.
@@ -91,11 +85,9 @@ lint-mojo = { git = "https://github.com/magmalake/lint.mojo.git", rev = "bf35f14
 # parquet-mojo 0.9.x keeps the Arrow layer in arrow-mlake-mojo, and threads-mojo
 # keeps whatever toolchains spell differently in a compat directory picked by
 # the include path (`../threads.mojo/compat`).
-#
-# sqlite.mojo's package directory is `sqlite/` at its repo root, not `src/`;
-# postgres.mojo's is `src/postgres`, so it takes the usual `/src`.
+# postgres.mojo's package is `src/postgres`, so it takes the usual `/src`.
 [activation.env]
-ICEBERG_INCLUDES = "-I src -I ../threads.mojo/src -I ../threads.mojo/compat -I ../hashes.mojo/src -I ../deflate.mojo/src -I ../avro.mojo/src -I ../thrift.mojo/src -I ../snappy.mojo/src -I ../parquet.mojo/src -I ../arrow-mlake.mojo/src -I ../memory-region.mojo/src -I ../roaring.mojo/src -I ../objectstore.mojo/src -I ../evloop.mojo/src -I ../zstd.mojo/src -I ../lz4.mojo/src -I ../brotli.mojo/src -I ../sqlite.mojo -I ../postgres.mojo/src"
+ICEBERG_INCLUDES = "-I src -I ../threads.mojo/src -I ../threads.mojo/compat -I ../hashes.mojo/src -I ../deflate.mojo/src -I ../avro.mojo/src -I ../thrift.mojo/src -I ../snappy.mojo/src -I ../parquet.mojo/src -I ../arrow-mlake.mojo/src -I ../memory-region.mojo/src -I ../roaring.mojo/src -I ../objectstore.mojo/src -I ../evloop.mojo/src -I ../zstd.mojo/src -I ../lz4.mojo/src -I ../brotli.mojo/src -I ../postgres.mojo/src"
 
 [tasks]
 # Builds the test binary, brings up the REST mock (and MinIO and a throwaway
@@ -219,7 +211,7 @@ postgres-mojo = { git = "https://github.com/magmalake/postgres.mojo", rev = "919
 roaring-mojo = { git = "https://github.com/magmalake/roaring.mojo", rev = "f12b8a370a769d0698240e8d88809d92c14e06f4" }
 threads-mojo = { git = "https://github.com/magmalake/threads.mojo", rev = "e74bff7fef4929770a0bcc59cb781c7fe65f64aa" }
 thrift-mojo = { git = "https://github.com/magmalake/thrift.mojo", rev = "17d54dd01546e0cfd0f2e60ee163decfdaa3b5a4" }
-sqlite-mojo = { git = "https://github.com/magmalake/sqlite.mojo", rev = "fa7a325f59b93ca3d8c0e1c368f9231f89ffe7c4" }
+sqlite = { git = "https://github.com/ehsanmok/sqlite", rev = "ce6c5d990506e03e4330af768e4a5813e54d5622" }
 
 [package.build-dependencies]
 mojo-compiler = "==1.3.0"
@@ -241,4 +233,4 @@ postgres-mojo = { git = "https://github.com/magmalake/postgres.mojo", rev = "919
 roaring-mojo = { git = "https://github.com/magmalake/roaring.mojo", rev = "f12b8a370a769d0698240e8d88809d92c14e06f4" }
 threads-mojo = { git = "https://github.com/magmalake/threads.mojo", rev = "e74bff7fef4929770a0bcc59cb781c7fe65f64aa" }
 thrift-mojo = { git = "https://github.com/magmalake/thrift.mojo", rev = "17d54dd01546e0cfd0f2e60ee163decfdaa3b5a4" }
-sqlite-mojo = { git = "https://github.com/magmalake/sqlite.mojo", rev = "fa7a325f59b93ca3d8c0e1c368f9231f89ffe7c4" }
+sqlite = { git = "https://github.com/ehsanmok/sqlite", rev = "ce6c5d990506e03e4330af768e4a5813e54d5622" }

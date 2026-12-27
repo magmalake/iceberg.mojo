@@ -43,7 +43,7 @@ jobs:
       # The tests compile these from source next door, as CI does.
       - name: Check out the sibling libraries
         run: |
-          for r in hashes deflate avro thrift snappy parquet arrow-mlake memory-region roaring objectstore evloop zstd lz4 threads sqlite postgres brotli; do
+          for r in hashes deflate avro thrift snappy parquet arrow-mlake memory-region roaring objectstore evloop zstd lz4 threads postgres brotli; do
             rm -rf "../$r.mojo"
             git clone -q --depth 1 "https://github.com/magmalake/$r.mojo" "../$r.mojo"
           done
@@ -84,19 +84,15 @@ jobs:
           s = s.replace(old, '\n[package]\nname = "iceberg"\n')
 
           names = {"zstd": "zstd-mlake"}
-          # Mojo Forge's `sqlite` is the library sqlite.mojo was forked from.
-          fixed = {"sqlite": "0.3.0"}
 
           def forge(m):
               name, url, rev = m.groups()
-              version = fixed.get(name)
-              if not version:
-                  raw = url.replace("github.com", "raw.githubusercontent.com")
-                  raw = raw.removesuffix(".git") + f"/{rev}/pixi.toml"
-                  toml = urllib.request.urlopen(raw).read().decode()
-                  package = toml.split("\n[package]\n")[1]
-                  version = re.search(r'(?m)^version = "(.+)"', package).group(1)
-              print(f"{name}-mojo -> {names.get(name, name)} {version}")
+              raw = url.replace("github.com", "raw.githubusercontent.com")
+              raw = raw.removesuffix(".git") + f"/{rev}/pixi.toml"
+              toml = urllib.request.urlopen(raw).read().decode()
+              package = toml.split("\n[package]\n")[1]
+              version = re.search(r'(?m)^version = "(.+)"', package).group(1)
+              print(f"{name} -> {names.get(name, name)} {version}")
               return f'{names.get(name, name)} = "=={version}"'
 
           # In the package's own tables only; test features keep the git ones.
@@ -105,7 +101,7 @@ jobs:
               before, rest = s.split(head)
               body, sep, after = rest.partition("\n[")
               body = re.sub(r'(?m)^libc = \{ git = .*\}$', 'libc = ">=0.1.3,<0.2"', body)
-              body = re.sub(r'(?m)^([a-z0-9-]+)-mojo = \{ git = "(.+?)", rev = "(.+?)" \}$', forge, body)
+              body = re.sub(r'(?m)^([a-z0-9-]+?)(?:-mojo)? = \{ git = "(.+?)", rev = "(.+?)" \}$', forge, body)
               assert "git =" not in body, body
               s = before + head + body + sep + after
           # Forge first, so its `snappy` or `lz4` isn't conda-forge's.

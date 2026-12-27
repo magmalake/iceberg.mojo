@@ -54,8 +54,8 @@ jobs:
       # to it. objectstore, evloop, zstd, lz4 and brotli are
       # *also* pixi git source dependencies, which install the C libraries they
       # load; the checkouts here supply their Mojo sources.
-      # sqlite.mojo and postgres.mojo are the same shape, for libsqlite and
-      # libpq. threads.mojo has no shim at all — it calls the pthread symbols
+      # postgres.mojo is the same shape, for libpq. sqlite (ehsanmok/sqlite)
+      # installs as source, so it needs no checkout. threads.mojo has no shim at all — it calls the pthread symbols
       # libc already exports — so a source checkout is all it needs.
       - uses: actions/checkout@v4
         with:
@@ -136,11 +136,6 @@ jobs:
         with:
           repository: magmalake/threads.mojo
           path: threads.mojo
-
-      - uses: actions/checkout@v4
-        with:
-          repository: magmalake/sqlite.mojo
-          path: sqlite.mojo
 
       - uses: actions/checkout@v4
         with:
@@ -296,11 +291,6 @@ jobs:
         with:
           repository: magmalake/threads.mojo
           path: threads.mojo
-
-      - uses: actions/checkout@v4
-        with:
-          repository: magmalake/sqlite.mojo
-          path: sqlite.mojo
 
       - uses: actions/checkout@v4
         with:

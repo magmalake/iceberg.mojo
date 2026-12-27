@@ -1100,7 +1100,7 @@ directions by hand; one that it wrote is a test fixture.
   rather than once per file.
 - **Catalogs** — a filesystem catalog (`version-hint.text` or highest-versioned
   `*.metadata.json`, ties broken by `last-updated-ms`), gzipped metadata, a
-  **REST catalog** over HTTPS, and a **SQL catalog** over sqlite.mojo (local
+  **REST catalog** over HTTPS, and a **SQL catalog** over [sqlite](https://github.com/ehsanmok/sqlite) (local
   development and PyIceberg test parity) or postgres.mojo (the same catalog,
   shared by several writers).
 
@@ -1260,7 +1260,7 @@ implementations read and commit to the same tables in turn.
 
 ### SQL catalog
 
-`SqlCatalog` runs on **sqlite.mojo or postgres.mojo**, chosen by the URI and
+`SqlCatalog` runs on **[sqlite](https://github.com/ehsanmok/sqlite) or postgres.mojo**, chosen by the URI and
 nothing else — every method below is the same either way. What that buys is
 two different things.
 
@@ -1851,7 +1851,7 @@ the include path. A compiled package loads only in the compiler that built it.
 -I ../hashes.mojo/src -I ../deflate.mojo/src -I ../snappy.mojo/src \
 -I ../zstd.mojo/src -I ../lz4.mojo/src -I ../brotli.mojo/src \
 -I ../threads.mojo/src -I ../threads.mojo/compat -I ../libc.mojo/src \
--I ../sqlite.mojo -I ../postgres.mojo/src
+-I ../postgres.mojo/src
 ```
 
 Add `openssl`, `libbrotlienc`, `libsqlite` and `libpq` from conda-forge: they are loaded at
