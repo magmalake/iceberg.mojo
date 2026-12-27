@@ -1,4 +1,4 @@
-"""A JDBC-style SQL catalog, over sqlite.mojo or postgres.mojo — the schema
+"""A JDBC-style SQL catalog, over sqlite or postgres.mojo — the schema
 and semantics PyIceberg's `SqlCatalog` uses.
 
 Which backend answers is the URI's business and nothing else's:

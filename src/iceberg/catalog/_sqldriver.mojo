@@ -2,7 +2,7 @@
 
 The catalog's SQL is ordinary: `SELECT`, `INSERT`, `UPDATE` and `DELETE` over
 two tables whose DDL is PyIceberg's, with every value bound as text. What
-differs between sqlite.mojo and postgres.mojo is not the SQL but the shape of
+differs between sqlite and postgres.mojo is not the SQL but the shape of
 the client — sqlite compiles a `Statement` and binds `?` by position while
 libpq takes `$1` and a parallel value array; sqlite's "rows affected" is
 `sqlite3_changes` while libpq's is the command tag — and that is all this
@@ -46,7 +46,7 @@ from ..json import substr
 
 
 comptime DRIVER_SQLITE = 0
-"""`SqlDriver.kind` for a sqlite.mojo `Database`."""
+"""`SqlDriver.kind` for a sqlite `Database`."""
 comptime DRIVER_POSTGRES = 1
 """`SqlDriver.kind` for a postgres.mojo `Connection`."""
 
@@ -154,7 +154,7 @@ def is_unique_violation(err: Error) -> Bool:
         True for PostgreSQL's SQLSTATE ``23505``, which postgres.mojo formats
         into the message and `postgres.sqlstate_of` reads back out, and for
         SQLite's ``UNIQUE constraint failed`` / ``PRIMARY KEY must be
-        unique``, which sqlite.mojo passes through from `sqlite3_errmsg`.
+        unique``, which sqlite passes through from `sqlite3_errmsg`.
     """
     if postgres.sqlstate_of(err) == String(postgres.UNIQUE_VIOLATION):
         return True
@@ -183,7 +183,7 @@ struct SqlDriver(Movable):
     directly: postgres.mojo's `Connection.query` takes `mut self` while the
     catalog's readers (`load_table`, `list_tables`, `namespace_exists`) take an
     immutable `self`, and the `ArcPointer`'s interior mutability is what lets a
-    read stay a read. sqlite.mojo's `Database` already takes `self` on every
+    read stay a read. sqlite's `Database` already takes `self` on every
     call, so it is stored inline.
     """
 
