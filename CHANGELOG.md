@@ -10,6 +10,8 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+## [0.18.3] - 2026-12-27
+
 ### Changed
 
 - The SQL catalog uses [ehsanmok/sqlite](https://github.com/ehsanmok/sqlite) 0.3.0, not our fork of it, sqlite-mojo. An environment can't have both, and `sqlite` is also the name of conda-forge's package with the `sqlite3` command, which can't be installed beside it.
