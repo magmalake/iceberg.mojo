@@ -1835,10 +1835,6 @@ Name all of them, with the `https://forge.mojolang.org::` part: conda-forge has 
 `avro`, `brotli`, `lz4`, `snappy`, `sqlite` and `thrift`, and pixi looks for those there
 otherwise ([rattler#3458](https://github.com/conda/rattler/issues/3458)).
 
-[mojoshelf](https://mojoshelf.org) has `iceberg-mojo` 0.17.2, which `pixi shelf add iceberg-mojo`
-builds from source. Newer versions are only on Mojo Forge. Use one or the other in a project: they install
-the same files.
-
 ### From source
 
 With any other compiler, check the libraries out beside this one and put their sources on
