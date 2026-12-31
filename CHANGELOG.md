@@ -10,6 +10,16 @@ Releases before 0.6.0 predate this file; their contents are in the commit log
 
 ## [Unreleased]
 
+## [0.18.4] - 2026-12-31
+
+### Changed
+
+- Pins objectstore-mojo 0.8.3 and evloop-mojo 0.3.0, which take TLS from the [`tls`](https://github.com/magmalake/tls.mojo) package. A build from source needs `-I ../tls.mojo/src` too.
+
+### Fixed
+
+- A server that closes an https connection while a request is being sent is an error on Linux too. It raised `SIGPIPE`, which ended a program that doesn't ignore it.
+
 ## [0.18.3] - 2026-12-27
 
 ### Changed

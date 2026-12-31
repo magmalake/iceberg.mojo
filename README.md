@@ -1847,7 +1847,7 @@ the include path. A compiled package loads only in the compiler that built it.
 -I ../hashes.mojo/src -I ../deflate.mojo/src -I ../snappy.mojo/src \
 -I ../zstd.mojo/src -I ../lz4.mojo/src -I ../brotli.mojo/src \
 -I ../threads.mojo/src -I ../threads.mojo/compat -I ../libc.mojo/src \
--I ../postgres.mojo/src
+-I ../tls.mojo/src -I ../postgres.mojo/src
 ```
 
 Add `openssl`, `libbrotlienc`, `libsqlite` and `libpq` from conda-forge: they are loaded at
